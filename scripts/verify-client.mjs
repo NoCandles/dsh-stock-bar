@@ -3185,6 +3185,16 @@ section('模拟盘（纸交易）');
   await settle(6);
   check('策略开关触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 5, null);
 
+  // 一键预设：按钮存在 + 点击即加一条规则（写设置 + 重拉）
+  const presetBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('止损：亏 5% 全卖'));
+  check('有一键预设「止损：亏 5% 全卖」', !!presetBtn);
+  check('预设按钮带说明 title', presetBtn && String(presetBtn.props.title || '').includes('保命规则'), null);
+  check('五个预设按钮齐全', ['止盈：赚 15% 卖一半', '大赚 30% 清仓', '回本就卖（解套出局）', '跌破 5% 先问 AI']
+    .every((t) => collect(tree).some((n) => n.tag === 'button' && allText(n.kids).includes(t))), null);
+  if (presetBtn) { presetBtn.props.onClick({}); await settle(8); }
+  check('预设点击触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 6, null);
+  check('预设点击后重拉 /sim/state', fetchLog.filter((u) => u.includes('/sim/state')).length >= stateBefore + 2, null);
+
   // 手动跑一轮 → POST /sim/auto，完成后提示 + 刷新
   const autoBefore = fetchLog.filter((u) => u.includes('/sim/auto')).length;
   const runBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 跑一轮决策'));
