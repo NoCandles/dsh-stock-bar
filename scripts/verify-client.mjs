@@ -3016,6 +3016,11 @@ section('交易流水');
   await settle(6);
   check('空标的记账不抛错', err === null, err && err.message);
   check('空标的记账给出错误提示', /请填写股票代码或名称/.test(allText(tree)), null);
+  // 标的也从清单下拉里选（与模拟盘同一个 SymbolPick）
+  const tform = findByClass(tree, 'dst-form')[0];
+  const tsel = collect(tform).find((n) => n.tag === 'select');
+  check('流水表单的标的也走清单下拉', !!tsel, null);
+  check('流水下拉留了手动输入口子', tsel && collect(tsel).some((n) => n.props.value === '__manual'), null);
 
   // 按标的分类：出现过多只标的时给筛选胶囊（全部 + 各标的）
   const sfBtns = () => collect(tree).filter((n) => n.tag === 'button'
@@ -3059,12 +3064,19 @@ section('模拟盘（纸交易）');
   check('空表单模拟成交不抛错', err === null, err && err.message);
   check('空表单给出错误提示', /请填写代码或名称/.test(allText(tree)), null);
 
-  // 填一笔买入并提交：表单输入顺序 = 代码 / 价格 / 股数 / 手续费 / 日期
+  // 填一笔买入并提交：标的走「从清单里选」的下拉（不用手打代码），
+  // 表单输入顺序 = 价格 / 股数 / 手续费 / 日期
   const form = findByClass(tree, 'dst-form')[0];
+  const fsel = collect(form).find((n) => n.tag === 'select');
+  check('模拟盘标的从清单下拉里选', !!fsel);
+  const selOpts = fsel ? collect(fsel).filter((n) => n.tag === 'option').map((n) => n.props.value) : [];
+  check('下拉列出清单里的标的', selOpts.includes('sh600519'), selOpts);
+  check('下拉留了手动输入口子', selOpts.includes('__manual'), selOpts);
+  if (fsel) fsel.props.onChange({ target: { value: 'sh600519' } });
   const fins = collect(form).filter((n) => n.tag === 'input');
-  check('模拟盘表单有 5 个输入', fins.length === 5, fins.length);
+  check('模拟盘表单有 4 个输入', fins.length === 4, fins.length);
   const setIn = (el, v) => el.props.onChange({ target: { value: v } });
-  if (fins.length >= 3) { setIn(fins[0], 'sh515050'); setIn(fins[1], '0.68'); setIn(fins[2], '1000'); }
+  if (fins.length >= 2) { setIn(fins[0], '0.68'); setIn(fins[1], '1000'); }
   const saveBefore = fetchLog.filter((u) => u.includes('/sim/save')).length;
   const logBefore = simLog.length;
   // 受控输入改完会重渲染，按钮节点每次都重建——先 settle 再现取最新的提交按钮，
@@ -3078,7 +3090,7 @@ section('模拟盘（纸交易）');
   check('模拟成交请求 /sim/save', fetchLog.filter((u) => u.includes('/sim/save')).length === saveBefore + 1, null);
   check('请求体是买入 0.68 × 1000 股', (() => {
     const p = simLog[logBefore];
-    return p && p.side === 'buy' && p.shares === 1000 && Math.abs(p.price - 0.68) < 1e-9 && p.symbol === 'sh515050';
+    return p && p.side === 'buy' && p.shares === 1000 && Math.abs(p.price - 0.68) < 1e-9 && p.symbol === 'sh600519';
   })(), simLog[logBefore]);
   check('成交后给出提示', /模拟买入成功/.test(allText(tree)), null);
 
