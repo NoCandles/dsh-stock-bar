@@ -562,6 +562,11 @@ function fakeFetch(url, init = {}) {
       body = { ok: true, settings: old };
     } else {
       STATE.settings = { ...STATE.settings, ...patch };
+      // 真宿主里 /settings/save 与 /sim/state 读同一份 store：设置里模拟盘相关键
+      // 保存后 /sim/state 必须能读到，否则回归不了「输入框改完弹回旧值」的 bug。
+      for (const k of ['simAuto', 'simAutoEvery', 'simAutoTimes', 'simStrategy']) {
+        if (patch[k] !== undefined) SIM_STATE[k] = patch[k];
+      }
       body = { ok: true, settings: STATE.settings };
     }
   } else if (u.includes('/sim/state')) {
@@ -3164,6 +3169,12 @@ section('模拟盘（纸交易）');
   if (aiTimes) aiTimes.props.onChange({ target: { value: '14:30' } });
   await settle(4);
   check('固定时点改动触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 3, null);
+  /* 回归：输入框显示 /sim/state 快照，保存后必须重拉并显示新值（否则打字会被弹回）。
+     settle 内部已把最新的渲染结果赋给全局 tree，直接 collect 即可。 */
+  const aiEvery2 = collect(tree).find((n) => n.tag === 'input' && String(n.props.title || '').includes('盘中每隔'));
+  const aiTimes2 = collect(tree).find((n) => n.tag === 'input' && String(n.props.title || '').includes('固定决策时点'));
+  check('间隔输入保存后显示新值 10（不弹回 0）', !!aiEvery2 && String(aiEvery2.props.value) === '10', aiEvery2 && aiEvery2.props.value);
+  check('时点输入保存后显示新值 14:30（不弹回 15:05）', !!aiTimes2 && aiTimes2.props.value === '14:30', aiTimes2 && aiTimes2.props.value);
 
   // 策略自动交易：开关 / 添加规则 / 规则行控件
   check('有策略交易开关', collect(tree).some((n) => n.tag === 'input' && n.props.title === '策略交易开关'));
