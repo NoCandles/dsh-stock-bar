@@ -376,7 +376,16 @@ const autoLog = [];
 const SIM_STATE = {
   simCash: 100000,
   simAuto: false,
+  simAutoEvery: 0,
   simAutoTime: '15:05',
+  simAutoTimes: '15:05',
+  simStrategy: {
+    enabled: false,
+    rules: [{
+      id: 'str1', enabled: true, symbol: '*', side: 'sell', cond: 'pnlBelow',
+      mode: 'direct', value: -5, pct: 100,
+    }],
+  },
   decisions: [{
     id: 'sd1', at: Date.now() - 3600e3, trigger: 'manual', action: 'buy', side: 'buy',
     symbol: 'sh515050', name: '通信ETF华夏', code: '515050', shares: 1000, price: 0.67,
@@ -559,7 +568,9 @@ function fakeFetch(url, init = {}) {
     // 注意：这个分支必须排在 '/state' 之前——'/sim/state' 字符串里包含 '/state'，
     // 放在后面会被主状态分支抢先匹配，返回的 body 就没有 account 了。
     body = { ok: true, simCash: SIM_STATE.simCash, account: SIM_STATE.account,
-      simAuto: SIM_STATE.simAuto, simAutoTime: SIM_STATE.simAutoTime,
+      simAuto: SIM_STATE.simAuto, simAutoEvery: SIM_STATE.simAutoEvery,
+      simAutoTimes: SIM_STATE.simAutoTimes,
+      simStrategy: SIM_STATE.simStrategy,
       decisions: SIM_STATE.decisions,
       trades: SIM_STATE.trades.slice(0, 300), quotes: SIM_STATE.quotes };
   }
@@ -3130,26 +3141,44 @@ section('模拟盘（纸交易）');
   check('清空后提示无记录', /还没有模拟成交记录/.test(allText(tree)), null);
   check('说明强调不影响真实持仓', /不影响真实持仓/.test(allText(tree)), null);
 
-  // AI 自动交易：开关 / 时刻 / 手动跑一轮 / 决策记录表
+  // AI 自动交易：开关 / 盘中轮询 / 固定时点 / 手动跑一轮 / 决策记录表
   const aiBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 跑一轮决策'));
   check('有「让 AI 跑一轮决策」按钮', !!aiBtn);
-  check('有自动决策开关（checkbox）', collect(tree).some((n) => n.tag === 'input' && n.props.type === 'checkbox'));
-  const aiTime = collect(tree).find((n) => n.tag === 'input' && n.props.type === 'time');
-  check('有自动决策时刻输入', !!aiTime && aiTime.props.value === '15:05', aiTime && aiTime.props.value);
+  check('有 AI 自动决策开关', collect(tree).some((n) => n.tag === 'input' && n.props.title === 'AI 自动决策开关'));
+  const aiEvery = collect(tree).find((n) => n.tag === 'input' && String(n.props.title || '').includes('盘中每隔'));
+  check('有盘中轮询间隔输入', !!aiEvery && String(aiEvery.props.value) === '0', aiEvery && aiEvery.props.value);
+  const aiTimes = collect(tree).find((n) => n.tag === 'input' && String(n.props.title || '').includes('固定决策时点'));
+  check('有固定时点输入（默认 15:05）', !!aiTimes && aiTimes.props.value === '15:05', aiTimes && aiTimes.props.value);
   check('决策记录表已渲染', /AI 决策记录/.test(allText(tree)) && /已成交/.test(allText(tree)), null);
   check('决策记录行 title 带理由', collect(tree).some((n) => String((n.props && n.props.title) || '').includes('缩量回踩成本线')), null);
 
-  // 开关 → patchSettings({simAuto:true})
+  // AI 开关与间隔/时点改动 → settings/save
   const setSaveBefore = fetchLog.filter((u) => u.includes('/settings/save')).length;
-  const boxes = collect(tree).filter((n) => n.tag === 'input' && n.props.type === 'checkbox');
-  if (boxes.length) boxes[boxes.length - 1].props.onChange({ target: { checked: true } });
+  const aiBox = collect(tree).find((n) => n.tag === 'input' && n.props.title === 'AI 自动决策开关');
+  if (aiBox) aiBox.props.onChange({ target: { checked: true } });
   await settle(6);
-  check('开关触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 1, null);
-
-  // 时刻改动 → patchSettings({simAutoTime})
-  if (aiTime) aiTime.props.onChange({ target: { value: '14:30' } });
+  check('AI 开关触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 1, null);
+  if (aiEvery) aiEvery.props.onChange({ target: { value: '10' } });
   await settle(4);
-  check('时刻改动触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 2, null);
+  check('轮询间隔改动触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 2, null);
+  if (aiTimes) aiTimes.props.onChange({ target: { value: '14:30' } });
+  await settle(4);
+  check('固定时点改动触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 3, null);
+
+  // 策略自动交易：开关 / 添加规则 / 规则行控件
+  check('有策略交易开关', collect(tree).some((n) => n.tag === 'input' && n.props.title === '策略交易开关'));
+  const addRuleBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('添加规则'));
+  check('有「添加规则」按钮', !!addRuleBtn);
+  const ruleCond = collect(tree).find((n) => n.tag === 'select' && n.props.title === '规则条件');
+  check('规则条件选择器已渲染（默认盈亏≤）', !!ruleCond && ruleCond.props.value === 'pnlBelow', ruleCond && ruleCond.props.value);
+  const ruleMode = collect(tree).find((n) => n.tag === 'select' && n.props.title === '执行模式');
+  check('规则执行模式选择器（默认直接成交）', !!ruleMode && ruleMode.props.value === 'direct', ruleMode && ruleMode.props.value);
+  const ruleSym = collect(tree).find((n) => n.tag === 'select' && n.props.title === '规则标的');
+  check('规则标的下拉含「全部持仓」', ruleSym && collect(ruleSym).some((n) => n.tag === 'option' && n.props.value === '*'), null);
+  const stratBox = collect(tree).find((n) => n.tag === 'input' && n.props.title === '策略交易开关');
+  if (stratBox) stratBox.props.onChange({ target: { checked: true } });
+  await settle(6);
+  check('策略开关触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 4, null);
 
   // 手动跑一轮 → POST /sim/auto，完成后提示 + 刷新
   const autoBefore = fetchLog.filter((u) => u.includes('/sim/auto')).length;

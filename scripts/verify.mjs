@@ -996,7 +996,11 @@ section('模拟盘 /sim —— 纸交易全流程');
   check('无标的返回结构化错误', noSym.json.ok === false && !!noSym.json.error, noSym.json);
 
   // AI 自动交易：离线（无模型服务）时给结构化错误，不影响其余功能
-  check('响应里带 simAuto/simAutoTime', empty.json.simAuto === false && empty.json.simAutoTime === '15:05', empty.json);
+  check('响应里带 simAuto/simAutoEvery/simAutoTimes/simStrategy',
+    empty.json.simAuto === false && empty.json.simAutoEvery === 0
+    && empty.json.simAutoTimes === '15:05'
+    && empty.json.simStrategy && empty.json.simStrategy.enabled === false
+    && Array.isArray(empty.json.simStrategy.rules), empty.json.simStrategy);
   const auto = await call(ctx, '/sim/auto', { method: 'POST', body: {} });
   check('AI 决策接口已注册', auto.status === 200, auto.status);
   if (OFFLINE) {
