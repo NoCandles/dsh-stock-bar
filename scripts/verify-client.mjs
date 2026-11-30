@@ -3189,8 +3189,19 @@ section('模拟盘（纸交易）');
   const presetBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('止损：亏 5% 全卖'));
   check('有一键预设「止损：亏 5% 全卖」', !!presetBtn);
   check('预设按钮带说明 title', presetBtn && String(presetBtn.props.title || '').includes('保命规则'), null);
-  check('五个预设按钮齐全', ['止盈：赚 15% 卖一半', '大赚 30% 清仓', '回本就卖（解套出局）', '跌破 5% 先问 AI']
+  check('八个预设按钮齐全', ['止盈：赚 15% 卖一半', '大赚 30% 清仓', '追踪止盈：从高点回落 8% 卖',
+    '金叉买入：MA5 上穿 MA10', '放量 + 突破 20 日高点 才买', '死叉清仓：MA5 下穿 MA10', '跌破 5% 先问 AI']
     .every((t) => collect(tree).some((n) => n.tag === 'button' && allText(n.kids).includes(t))), null);
+  // 量化条件：条件下拉含金叉/放量/突破/追踪止盈 9 项；可加条件（AND）
+  const condSel = collect(tree).find((n) => n.tag === 'select' && n.props.title === '规则条件');
+  check('条件下拉 9 项（含量化条件）', condSel && collect(condSel).filter((n) => n.tag === 'option').length === 9,
+    condSel && collect(condSel).filter((n) => n.tag === 'option').length);
+  check('条件含 MA 金叉/放量/突破/追踪止盈', ['maGolden', 'volSpike', 'highBreak', 'trailDown']
+    .every((v) => collect(condSel).some((n) => n.tag === 'option' && n.props.value === v)), null);
+  const addCondBtn = collect(tree).find((n) => n.tag === 'button' && n.props.title && String(n.props.title).includes('再加一个条件'));
+  check('有「＋条件」按钮（条件 AND 组合）', !!addCondBtn);
+  const preset2 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('放量 + 突破 20 日高点 才买'));
+  check('组合条件预设带 AND 说明', preset2 && String(preset2.props.title || '').includes('两个条件同时满足'), null);
   if (presetBtn) { presetBtn.props.onClick({}); await settle(8); }
   check('预设点击触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 6, null);
   check('预设点击后重拉 /sim/state', fetchLog.filter((u) => u.includes('/sim/state')).length >= stateBefore + 2, null);
