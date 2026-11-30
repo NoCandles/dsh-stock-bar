@@ -370,9 +370,20 @@ const reorderLog = [];
 const itemSaveLog = [];
 /** 模拟盘请求体（按到达顺序记录），供模拟盘断言用 */
 const simLog = [];
+/** AI 自动交易请求体（按到达顺序记录），供 /sim/auto 断言用 */
+const autoLog = [];
 /** 模拟盘可变状态：fakeFetch 里的 /sim/* 分支直接改它 */
 const SIM_STATE = {
   simCash: 100000,
+  simAuto: false,
+  simAutoTime: '15:05',
+  decisions: [{
+    id: 'sd1', at: Date.now() - 3600e3, trigger: 'manual', action: 'buy', side: 'buy',
+    symbol: 'sh515050', name: '通信ETF华夏', code: '515050', shares: 1000, price: 0.67,
+    fee: 5, amount: 670, reason: '缩量回踩成本线，小幅补仓', executed: true,
+    error: null, comment: '整体观望，小幅补仓', provider: 'p', model: 'm',
+    cashAfter: 95420, positions: 2,
+  }],
   account: {
     cash: 96090, marketValue: 4020, totalAssets: 100110,
     totalPnl: 110, totalPnlPct: 0.11, realized: 113, fees: 10, tradeCount: 2,
@@ -548,7 +559,16 @@ function fakeFetch(url, init = {}) {
     // 注意：这个分支必须排在 '/state' 之前——'/sim/state' 字符串里包含 '/state'，
     // 放在后面会被主状态分支抢先匹配，返回的 body 就没有 account 了。
     body = { ok: true, simCash: SIM_STATE.simCash, account: SIM_STATE.account,
+      simAuto: SIM_STATE.simAuto, simAutoTime: SIM_STATE.simAutoTime,
+      decisions: SIM_STATE.decisions,
       trades: SIM_STATE.trades.slice(0, 300), quotes: SIM_STATE.quotes };
+  }
+  else if (u.includes('/sim/auto')) {
+    let patch = {};
+    try { patch = JSON.parse(init.body || '{}'); } catch { /* 空补丁 */ }
+    autoLog.push(patch);
+    body = { ok: true, comment: '整体观望，小幅补仓通信ETF', executed: 1, total: 2,
+      decisions: [], latencyMs: 12, provider: 'p', model: 'm' };
   }
   else if (u.includes('/sim/save')) {
     let patch = {};
@@ -3109,6 +3129,34 @@ section('模拟盘（纸交易）');
   check('清空请求 /sim/clear', fetchLog.filter((u) => u.includes('/sim/clear')).length === clrBefore + 1, null);
   check('清空后提示无记录', /还没有模拟成交记录/.test(allText(tree)), null);
   check('说明强调不影响真实持仓', /不影响真实持仓/.test(allText(tree)), null);
+
+  // AI 自动交易：开关 / 时刻 / 手动跑一轮 / 决策记录表
+  const aiBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 跑一轮决策'));
+  check('有「让 AI 跑一轮决策」按钮', !!aiBtn);
+  check('有自动决策开关（checkbox）', collect(tree).some((n) => n.tag === 'input' && n.props.type === 'checkbox'));
+  const aiTime = collect(tree).find((n) => n.tag === 'input' && n.props.type === 'time');
+  check('有自动决策时刻输入', !!aiTime && aiTime.props.value === '15:05', aiTime && aiTime.props.value);
+  check('决策记录表已渲染', /AI 决策记录/.test(allText(tree)) && /已成交/.test(allText(tree)), null);
+  check('决策记录行 title 带理由', collect(tree).some((n) => String((n.props && n.props.title) || '').includes('缩量回踩成本线')), null);
+
+  // 开关 → patchSettings({simAuto:true})
+  const setSaveBefore = fetchLog.filter((u) => u.includes('/settings/save')).length;
+  const boxes = collect(tree).filter((n) => n.tag === 'input' && n.props.type === 'checkbox');
+  if (boxes.length) boxes[boxes.length - 1].props.onChange({ target: { checked: true } });
+  await settle(6);
+  check('开关触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 1, null);
+
+  // 时刻改动 → patchSettings({simAutoTime})
+  if (aiTime) aiTime.props.onChange({ target: { value: '14:30' } });
+  await settle(4);
+  check('时刻改动触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 2, null);
+
+  // 手动跑一轮 → POST /sim/auto，完成后提示 + 刷新
+  const autoBefore = fetchLog.filter((u) => u.includes('/sim/auto')).length;
+  const runBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 跑一轮决策'));
+  if (runBtn) { runBtn.props.onClick({}); await settle(10); }
+  check('手动决策请求 /sim/auto', fetchLog.filter((u) => u.includes('/sim/auto')).length === autoBefore + 1, null);
+  check('决策完成后给出提示', /AI 决策完成：1 笔成交 \/ 2 条决策/.test(allText(tree)), allText(tree).slice(0, 200));
 }
 
 section('财报 / 除权日历');

@@ -198,7 +198,7 @@ const ROUTE_LIST = [
   '/trades/save', '/trades/remove', '/trades/clear', '/trades/apply',
   '/alerts/save', '/alerts/remove', '/alerts/ack', '/alerts/history', '/alerts/history/clear',
   '/equity', '/equity/clear',
-  '/sim/state', '/sim/save', '/sim/remove', '/sim/clear',
+  '/sim/state', '/sim/save', '/sim/remove', '/sim/clear', '/sim/auto',
   '/calendar',
   '/ai/models', '/ai/analyze', '/ai/portfolio',
   '/ai/history', '/ai/history/get', '/ai/history/remove', '/ai/history/clear', '/ai/chat', '/ai/verdict', '/ai/plan',
@@ -994,6 +994,17 @@ section('模拟盘 /sim —— 纸交易全流程');
     { cash: empty.json.account.cash });
   const noSym = await call(ctx, '/sim/save', { method: 'POST', body: { side: 'buy', price: 1, shares: 100 } });
   check('无标的返回结构化错误', noSym.json.ok === false && !!noSym.json.error, noSym.json);
+
+  // AI 自动交易：离线（无模型服务）时给结构化错误，不影响其余功能
+  check('响应里带 simAuto/simAutoTime', empty.json.simAuto === false && empty.json.simAutoTime === '15:05', empty.json);
+  const auto = await call(ctx, '/sim/auto', { method: 'POST', body: {} });
+  check('AI 决策接口已注册', auto.status === 200, auto.status);
+  if (OFFLINE) {
+    check('离线时 AI 决策返回结构化错误', auto.json.ok === false
+      && /AI 决策失败|模型|dsh-llm/.test(String(auto.json.error || '')), auto.json);
+  } else {
+    check('在线时 AI 决策返回结构（ok 或结构化错误）', typeof auto.json.ok === 'boolean', auto.json);
+  }
 }
 
 section('财报/除权日历 /calendar');
