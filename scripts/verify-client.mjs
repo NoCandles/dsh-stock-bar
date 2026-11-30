@@ -132,6 +132,8 @@ const STATE = {
 // 宿主返回的 items 是「每只标的一条」（按 symbol upsert），指数也在里面、靠 index 标记区分。
 // 这里曾经写成「非指数项 + 全部」，导致同一只出现两次，把表格行数和选中数的断言都带偏了。
 STATE.items = STATE.strip.slice();
+// 一只只自选未持仓的标的（shares=0）：供「自选 → 持仓一键转换」用例使用
+STATE.items.push(mkItem({ symbol: 'sh600036', code: '600036', name: '招商银行', price: 38.6, prevClose: 38.9, watch: true, onStrip: false }));
 
 /* ---------- 分时 / 盘口 / 流水 夹具 ---------- */
 
@@ -3034,6 +3036,25 @@ section('切换标签页 / 自选');
     await settle(6);
     check('切标签后仍能正常渲染', findByClass(tree, 'dst-bar').length === 1);
   }
+}
+
+section('自选 → 持仓一键转换');
+{
+  check('切到自选标签页', clickText('自选'));
+  await settle(6);
+  const holdBtns = () => collect(tree).filter((n) => n.tag === 'button' && allText(n.kids).trim() === '＋持仓');
+  check('自选页有「＋持仓」按钮', holdBtns().length > 0, holdBtns().length);
+  const btn = holdBtns()[0];
+  const saveBefore = fetchLog.filter((u) => u.includes('/items/save')).length;
+  let err = null;
+  try { btn.props.onClick({ preventDefault() {}, stopPropagation() {} }); } catch (e) { err = e; }
+  check('点「＋持仓」不抛错', err === null, err && err.message);
+  await settle(10);
+  const saves = fetchLog.filter((u) => u.includes('/items/save'));
+  check('转持仓发出了 /items/save', saves.length === saveBefore + 1, saves.slice(-1));
+  const lastSave = itemSaveLog[itemSaveLog.length - 1] || {};
+  check('保存的是 100 股（默认）', lastSave.symbol === 'sh600036' && lastSave.shares === 100, lastSave);
+  check('转完自动跳回持仓页', /成本/.test(allText(tree)) && /盈亏/.test(allText(tree)), null);
 }
 
 section('交易流水');
