@@ -392,6 +392,10 @@ const SIM_STATE = {
     fee: 5, amount: 670, reason: '缩量回踩成本线，小幅补仓', executed: true,
     error: null, comment: '整体观望，小幅补仓', provider: 'p', model: 'm',
     cashAfter: 95420, positions: 2,
+  }, {
+    id: 'sd2', at: Date.now() - 1800e3, trigger: 'auto', action: 'hold',
+    symbol: 'sh562360', name: '', code: '562360', reason: '短线冲高明显，等待回落再观察。',
+    executed: false, error: null, comment: '观望为主', provider: 'p', model: 'm',
   }],
   account: {
     cash: 96090, marketValue: 4020, totalAssets: 100110,
@@ -3157,6 +3161,30 @@ section('模拟盘（纸交易）');
   check('决策记录表已渲染', /AI 决策记录/.test(allText(tree)) && /已成交/.test(allText(tree)), null);
   check('决策记录行 title 带理由', collect(tree).some((n) => String((n.props && n.props.title) || '').includes('缩量回踩成本线')), null);
 
+  /* 决策记录标的 → 点击弹 K 线弹窗（再点同一个关 / 点别的换 / ✕ 关闭） */
+  const peekLinks = () => collect(tree).filter((n) => n.tag === 'a' && String(n.props.className || '').includes('dst-link'));
+  const klBefore = fetchLog.filter((u) => u.includes('/kline')).length;
+  const link1 = peekLinks().find((n) => allText(n).includes('通信ETF华夏'));
+  check('决策记录标的是可点链接', !!link1, null);
+  if (link1) { link1.props.onClick({ stopPropagation() {} }); await settle(10); }
+  const peekOf = () => collect(tree).find((n) => String(n.props.className || '').includes('dst-peek') && !String(n.props.className || '').includes('scrim'));
+  check('点击标的弹出 K 线弹窗', !!peekOf(), null);
+  check('弹窗拉了该标的的 /kline', fetchLog.filter((u) => u.includes('/kline')).length === klBefore + 1
+    && fetchLog[fetchLog.length - 1].includes('symbol=sh515050'), fetchLog[fetchLog.length - 1]);
+  check('弹窗标题带名称', peekOf() && /K线 · 通信ETF华夏/.test(allText(peekOf())), null);
+  const closeBtn = peekOf() && collect(peekOf()).find((n) => n.tag === 'button' && String(n.props.title || '').includes('关闭K线弹窗'));
+  check('弹窗有关闭按钮', !!closeBtn, null);
+  if (closeBtn) { closeBtn.props.onClick({}); await settle(4); }
+  check('点 ✕ 关闭弹窗', !peekOf(), null);
+  const link2 = peekLinks().find((n) => allText(n).includes('sh562360'));
+  if (link2) { link2.props.onClick({ stopPropagation() {} }); await settle(10); }
+  check('点另一个标的换图（弹窗重开）', !!peekOf() && /K线 · sh562360/.test(allText(peekOf())), null);
+  check('换标的又拉了一次 /kline', fetchLog.filter((u) => u.includes('/kline')).length === klBefore + 2
+    && fetchLog[fetchLog.length - 1].includes('symbol=sh562360'), fetchLog[fetchLog.length - 1]);
+  const link2b = peekLinks().find((n) => allText(n).includes('sh562360'));
+  if (link2b) { link2b.props.onClick({ stopPropagation() {} }); await settle(4); }
+  check('再点同一个标的关闭弹窗', !peekOf(), null);
+
   // AI 开关与间隔/时点改动 → settings/save
   const setSaveBefore = fetchLog.filter((u) => u.includes('/settings/save')).length;
   const aiBox = collect(tree).find((n) => n.tag === 'input' && n.props.title === 'AI 自动决策开关');
@@ -4200,7 +4228,7 @@ section('折叠态');
     check('胶囊提示文案是「点一下展开」',
       /点一下展开/.test(String((dockEls[0] || {}).props && dockEls[0].props.title || '')),
       dockEls[0] && dockEls[0].props.title);
-    check('源码里没有 peek 残留', !/hoverPeek|dst-peek|const \[peek/.test(source), null);
+    check('源码里没有 hoverPeek 残留', !/hoverPeek/.test(source), null);
 
     let expandErr = null;
     try { dockEls[0].props.onClick({ preventDefault() {}, stopPropagation() {} }); } catch (e) { expandErr = e; }
