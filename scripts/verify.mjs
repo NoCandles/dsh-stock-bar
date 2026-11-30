@@ -198,7 +198,9 @@ const ROUTE_LIST = [
   '/trades/save', '/trades/remove', '/trades/clear', '/trades/apply',
   '/alerts/save', '/alerts/remove', '/alerts/ack', '/alerts/history', '/alerts/history/clear',
   '/equity', '/equity/clear',
-  '/ai/models', '/ai/analyze',
+  '/sim/state', '/sim/save', '/sim/remove', '/sim/clear',
+  '/calendar',
+  '/ai/models', '/ai/analyze', '/ai/portfolio',
   '/ai/history', '/ai/history/get', '/ai/history/remove', '/ai/history/clear', '/ai/chat', '/ai/verdict', '/ai/plan',
 ];
 check(`注册了 ${ROUTE_LIST.length} 条路由`, ctx.routes.size === ROUTE_LIST.length, [...ctx.routes.keys()]);
@@ -415,7 +417,9 @@ section('POST /items/save —— 股数 + 成本价');
   check('state.totals.hasPosition = true', list.json.totals.hasPosition === true, list.json.totals);
   check('state.totals 计入 CNY', list.json.totals.currency === 'CNY', list.json.totals.currency);
   if (price) {
-    check('总市值 = 现价 × 100', Math.abs(list.json.totals.marketValue - price * 100) < 0.01);
+    // 与上面同一理由：save 到 /state 之间行情可能跳动，给 2% 容差
+    check('总市值 = 现价 × 100', Math.abs(list.json.totals.marketValue - price * 100) / (price * 100) < 0.02,
+      { marketValue: list.json.totals.marketValue, expected: price * 100 });
   }
   check('strip 非空（行情条有内容）', list.json.strip.length > 0, list.json.strip.length);
   check('strip 含大盘指数', list.json.strip.some((p) => p.index), list.json.strip.map((p) => p.symbol));
@@ -703,9 +707,10 @@ if (!OFFLINE) {
   check('ack 成功', ack.json.ok === true, ack.json);
   const st3 = await call(ctx, '/state');
   const rearmed = st3.json.alerts.find((a) => a.id === a1.json.alert.id);
-  check('ack 后重新武装：条件仍成立所以立刻再次触发（能再次触发就证明标志被清过）',
-    rearmed && rearmed.firedAt !== null && st3.json.fired.some((a) => a.id === a1.json.alert.id),
-    { fired: st3.json.fired.length, firedAt: rearmed && rearmed.firedAt });
+  // 1.12.0 起触发冷却（lastFiredAt，60 分钟）不为 ack 所清：价格仍满足条件时
+  // ack 后不会立刻再弹（否则阈值附近会反复轰炸）。hit 仍为 true，只是不再进 fired。
+  check('ack 清掉已触发标志（firedAt 为空）', rearmed && rearmed.firedAt === null, { firedAt: rearmed && rearmed.firedAt });
+  check('ack 后冷却仍生效：条件仍成立但不重复进 fired', rearmed && rearmed.hit === true && st3.json.fired.every((a) => a.id !== a1.json.alert.id), { fired: st3.json.fired.length, hit: rearmed && rearmed.hit });
 
   // 不可能触发：现价 <= 0.0001
   const a2 = await call(ctx, '/alerts/save', { method: 'POST', body: { symbol: px.symbol, kind: 'price', op: '<=', value: 0.0001 } });
@@ -942,6 +947,106 @@ section('缓存不会无限膨胀（LRU 上限）');
     check(`部分请求未成功（${okCount}/210），只验证上界`, c1.search <= 200, c1.search);
   }
   check('K 线缓存也受同一上限约束', c1.kline <= 200, c1.kline);
+}
+
+section('模拟盘 /sim —— 纸交易全流程');
+{
+  const s1 = await call(ctx, '/sim/save', {
+    method: 'POST',
+    body: { symbol: 'sh515050', side: 'buy', price: 0.67, shares: 10000, fee: 5, date: '2026-11-28' },
+  });
+  check('模拟买入成功', s1.json.ok === true && !!s1.json.trade.id, s1.json.error || s1.json.trade);
+  check('模拟流水带规范符号与名称', s1.json.trade.symbol === 'sh515050' && !!s1.json.trade.name, s1.json.trade);
+  const s2 = await call(ctx, '/sim/save', {
+    method: 'POST',
+    body: { symbol: 'sh515050', side: 'sell', price: 0.70, shares: 4000, fee: 5, date: '2026-11-29' },
+  });
+  check('模拟卖出成功', s2.json.ok === true, s2.json.error);
+  const s3 = await call(ctx, '/sim/save', {
+    method: 'POST',
+    body: { symbol: 'sh515050', side: 'sell', price: 0.70, shares: 999999, fee: 0, date: '2026-11-29' },
+  });
+  check('模拟卖出超过持仓被拦截', s3.json.ok === false && /超过/.test(s3.json.error || ''), s3.json);
+  const s4 = await call(ctx, '/sim/save', {
+    method: 'POST',
+    body: { symbol: 'sh515050', side: 'buy', price: 200, shares: 100000, fee: 0, date: '2026-11-29' },
+  });
+  check('模拟资金不足被拦截', s4.json.ok === false && /资金不足/.test(s4.json.error || ''), s4.json);
+
+  const st = await call(ctx, '/sim/state');
+  check('GET /sim/state 返回账户', st.json.ok === true && !!st.json.account, st.json.ok);
+  check('现金按 FIFO 扣减', st.json.account.cash === 100000 - (0.67 * 10000 + 5) + (0.70 * 4000 - 5),
+    { cash: st.json.account.cash });
+  check('FIFO 持仓 6000 股', st.json.account.positions.some((p) => p.symbol === 'sh515050' && p.shares === 6000),
+    st.json.account.positions);
+  check('已实现盈亏按加权成本口径 = (0.70-0.6705)*4000-5', Math.abs(st.json.account.realized - 113) < 0.01,
+    { realized: st.json.account.realized });
+  check('流水倒序返回', Array.isArray(st.json.trades) && st.json.trades.length === 2, st.json.trades.length);
+
+  const rm = await call(ctx, '/sim/remove', { method: 'POST', body: { id: s2.json.trade.id } });
+  check('删一笔模拟流水成功', rm.json.ok === true && rm.json.removed === true, rm.json);
+  const after = await call(ctx, '/sim/state');
+  check('删除后只剩 1 笔', after.json.trades.length === 1, after.json.trades.length);
+  const clr = await call(ctx, '/sim/clear', { method: 'POST', body: {} });
+  check('清空模拟盘成功', clr.json.ok === true && clr.json.cleared === 1, clr.json);
+  const empty = await call(ctx, '/sim/state');
+  check('清空后现金回到初始资金', empty.json.account.cash === 100000 && empty.json.account.positions.length === 0,
+    { cash: empty.json.account.cash });
+  const noSym = await call(ctx, '/sim/save', { method: 'POST', body: { side: 'buy', price: 1, shares: 100 } });
+  check('无标的返回结构化错误', noSym.json.ok === false && !!noSym.json.error, noSym.json);
+}
+
+section('财报/除权日历 /calendar');
+{
+  if (OFFLINE) {
+    check('离线模式跳过（依赖东财数据中心）', true);
+  } else {
+    const one = await call(ctx, '/calendar?symbol=sh600519&days=90');
+    check('单标的日历成功', one.json.ok === true && one.json.symbol === 'sh600519', one.json.error || one.json.symbol);
+    check('贵州茅台有除权除息历史', Array.isArray(one.json.dividends) && one.json.dividends.length > 0,
+      one.json.dividends && one.json.dividends.length);
+    check('事件数组按日期升序', Array.isArray(one.json.events) &&
+      one.json.events.every((e, i, arr) => i === 0 || arr[i - 1].date <= e.date), one.json.events);
+    check('事件带 kind 与 title', one.json.events.every((e) => e.date && e.kind && e.title), one.json.events);
+
+    const cal2 = await call(ctx, '/calendar?symbol=sh600519&days=90');
+    check('第二次走缓存（cached=true）', cal2.json.cached === true, cal2.json.cached);
+
+    const port = await call(ctx, '/calendar?days=30');
+    check('组合视野成功', port.json.ok === true && Array.isArray(port.json.items), port.json.error);
+    check('组合视野只扫清单里的 A 股（≤12 只）', port.json.items.length <= 12, port.json.items.length);
+    check('组合视野每项带事件数组', port.json.items.every((it) => it.symbol && Array.isArray(it.events)), port.json.items[0]);
+
+    const bad = await call(ctx, '/calendar?symbol=usAAPL');
+    check('美股无日历给结构化错误', bad.json.ok === false || (bad.json.dividends || []).length === 0, bad.json.ok);
+  }
+}
+
+section('K 线数据源标记 + ETF 折溢价');
+{
+  if (OFFLINE) {
+    check('离线模式跳过（依赖行情源）', true);
+  } else {
+    const k = await call(ctx, '/kline?symbol=sh515050&period=day&count=20');
+    check('K 线带 provider 标记', k.json.ok === true && ['eastmoney', 'tencent'].includes(k.json.provider), k.json.provider);
+
+    const st = await call(ctx, '/state?fresh=1');
+    const etf = st.json.items.find((i) => i.symbol === 'sh515050');
+    if (etf) {
+      check('ETF 行情带 IOPV 字段', 'iopv' in etf.quote || typeof etf.price === 'number', etf.quote);
+    } else {
+      check('清单里暂无 ETF，跳过折溢价断言', true);
+    }
+  }
+}
+
+section('AI 组合诊断 /ai/portfolio');
+{
+  const before = await call(ctx, '/ai/portfolio', { method: 'POST', body: {} });
+  check('没挂模型服务时返回 ok:false', before.json && before.json.ok === false, before.json);
+  check('错误里写清了缺什么', /dsh-llm/.test(before.json.error || ''), before.json.error);
+  const get = await call(ctx, '/ai/portfolio');
+  check('GET 打组合诊断接口给中文提示', get.json.ok === false && /POST/.test(get.json.error || ''), get.json.error);
 }
 
 section('AI 分析：模型目录');

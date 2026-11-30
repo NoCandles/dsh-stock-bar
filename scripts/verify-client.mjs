@@ -170,6 +170,35 @@ function mkTrend(days = 1) {
 const TREND = mkTrend(1);
 /** 非空时 /trends 只回这个 HH:MM 之前的分时点（模拟盘中），见假 api 的 /trends 分支 */
 let TREND_CUT = null;
+/** 非空时 /trends 直接回这份数据（涨跌停封顶用例要造一个 10% 涨停日） */
+let TREND_OVERRIDE = null;
+
+/**
+ * 涨停日分时夹具：平安银行（主板 10%）昨收 10.12、一路涨到 11.13（+9.98%，基本触板）。
+ * 回归用：轴缘曾经被「留 20% 余量再吸附」吸到 ±12.00%，比涨停幅度还宽。
+ */
+function mkTrendLimitUp() {
+  const points = [];
+  const MINUTES = [];
+  for (let m = 9 * 60 + 30; m <= 11 * 60 + 30; m += 1) MINUTES.push(m);
+  for (let m = 13 * 60; m <= 15 * 60; m += 1) MINUTES.push(m);
+  const prev = 10.12;
+  const n = MINUTES.length;
+  MINUTES.forEach((min, i) => {
+    const px = +(prev * (1 + 0.0998 * (n > 1 ? i / (n - 1) : 1))).toFixed(2);
+    const hh = String(Math.floor(min / 60)).padStart(2, '0');
+    const mm = String(min % 60).padStart(2, '0');
+    points.push({
+      time: `2026-10-16 ${hh}:${mm}`,
+      open: px, price: px, high: px, low: px,
+      volume: 1200 + (i % 37) * 11, amount: 2e6 + i * 1000, avg: px,
+    });
+  });
+  return {
+    ok: true, symbol: PINGAN, code: '000001', market: 0, name: '平安银行',
+    prevClose: prev, days: 1, points, provider: 'eastmoney', ts: Date.now(),
+  };
+}
 
 /** 盘口：asks[0] 必须是卖1（最低卖价），bids[0] 是买1（最高买价）——
  *  这是 lib/providers.js:597-612 的顺序，界面负责把卖盘倒过来显示。 */
@@ -339,6 +368,52 @@ const fetchLog = [];
 const reorderLog = [];
 /** 行情保存请求体（按到达顺序记录），供 📌 上/下行情条断言用 */
 const itemSaveLog = [];
+/** 模拟盘请求体（按到达顺序记录），供模拟盘断言用 */
+const simLog = [];
+/** 模拟盘可变状态：fakeFetch 里的 /sim/* 分支直接改它 */
+const SIM_STATE = {
+  simCash: 100000,
+  account: {
+    cash: 96090, marketValue: 4020, totalAssets: 100110,
+    totalPnl: 110, totalPnlPct: 0.11, realized: 113, fees: 10, tradeCount: 2,
+    positions: [{
+      symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏',
+      shares: 6000, avgCost: 0.6705, price: 0.67, marketValue: 4020,
+      pnl: -3, pnlPct: -0.07,
+    }],
+  },
+  trades: [
+    { id: 's1', symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏',
+      side: 'buy', price: 0.67, shares: 10000, fee: 5, date: '2026-11-28', at: 1 },
+    { id: 's2', symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏',
+      side: 'sell', price: 0.70, shares: 4000, fee: 5, date: '2026-11-28', at: 2 },
+  ],
+  quotes: { sh515050: { price: 0.67, name: '通信ETF华夏', changePct: 0.3 } },
+};
+/** /calendar 打桩：组合视野与单标的两种返回 */
+const CAL_PORTFOLIO = {
+  ok: true, days: 90,
+  items: [
+    { symbol: 'sh600519', name: '贵州茅台', events: [
+      { date: '2026-12-05', kind: 'dividend', title: '每股派现 28.0242 元（含税）' },
+      { date: '2026-12-18', kind: 'forecast', title: '2026 年度业绩预告' },
+    ] },
+    { symbol: 'sh600522', name: '中天科技', events: [
+      { date: '2026-12-10', kind: 'lockup', title: '限售股解禁 1.2 亿股（占总股本 3.5%）' },
+    ] },
+    { symbol: 'sz000001', name: '平安银行', events: [] },
+  ],
+};
+const CAL_SYMBOL = {
+  ok: true, symbol: 'sh600519', name: '贵州茅台', days: 90, cached: false,
+  dividends: [{ exDate: '2026-06-26', note: '每股派现 28.0242 元' }],
+  forecasts: [{ noticeDate: '2026-01-20', reportDate: '2025 年度', type: '预增' }],
+  lockups: [],
+  events: [
+    { date: '2026-12-05', kind: 'dividend', title: '每股派现 28.0242 元（含税）' },
+    { date: '2026-12-18', kind: 'forecast', title: '2026 年度业绩预告' },
+  ],
+};
 /** 故障注入。null = 正常；'auth' = 宿主路由不存在，DSH 回 401；
  *  'offline' = 本地服务没起来，fetch 直接 reject。 */
 let FAULT = null;
@@ -469,7 +544,36 @@ function fakeFetch(url, init = {}) {
       STATE.settings = { ...STATE.settings, ...patch };
       body = { ok: true, settings: STATE.settings };
     }
-  } else if (u.includes('/state')) body = STATE;
+  } else if (u.includes('/sim/state')) {
+    // 注意：这个分支必须排在 '/state' 之前——'/sim/state' 字符串里包含 '/state'，
+    // 放在后面会被主状态分支抢先匹配，返回的 body 就没有 account 了。
+    body = { ok: true, simCash: SIM_STATE.simCash, account: SIM_STATE.account,
+      trades: SIM_STATE.trades.slice(0, 300), quotes: SIM_STATE.quotes };
+  }
+  else if (u.includes('/sim/save')) {
+    let patch = {};
+    try { patch = JSON.parse(init.body || '{}'); } catch { /* 空补丁 */ }
+    simLog.push(patch);
+    const trade = { id: `s${Date.now()}`, at: Date.now(), ...patch,
+      name: patch.symbol === 'sh515050' ? '通信ETF华夏' : patch.symbol };
+    SIM_STATE.trades.unshift(trade);
+    SIM_STATE.account.tradeCount = SIM_STATE.trades.length;
+    body = { ok: true, trade, account: SIM_STATE.account };
+  }
+  else if (u.includes('/sim/remove')) {
+    let patch = {};
+    try { patch = JSON.parse(init.body || '{}'); } catch { /* 空补丁 */ }
+    SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== patch.id);
+    body = { ok: true };
+  }
+  else if (u.includes('/sim/clear')) {
+    SIM_STATE.trades = [];
+    body = { ok: true, cleared: true };
+  }
+  else if (u.includes('/calendar')) {
+    body = u.includes('symbol=') ? CAL_SYMBOL : CAL_PORTFOLIO;
+  }
+  else if (u.includes('/state')) body = STATE;
   else if (u.includes('/kline')) {
     const q = new URL(u, 'http://x').searchParams;
     const count = Math.min(Number(q.get('count')) || 120, 1000);
@@ -481,7 +585,7 @@ function fakeFetch(url, init = {}) {
   } else if (u.includes('/trends')) {
     const q = new URL(u, 'http://x').searchParams;
     const days = Number(q.get('days')) || 1;
-    const full = days === 1 ? TREND : mkTrend(days);
+    const full = TREND_OVERRIDE || (days === 1 ? TREND : mkTrend(days));
     // TREND_CUT 模拟「盘中进行中」：只回当前时间之前的分时点，
     // 用来验证曲线右端会留白、不会把半天数据拉满整幅。
     body = TREND_CUT
@@ -1876,13 +1980,19 @@ section('分时图（默认图型）');
     // 纵轴自适应后还会把幅度吸附到好看档位（1/4 格取整），轴缘是 ±8.00% 这类数字
     const TREND_STEPS = [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 8, 10, 15, 20, 30];
     const niceStepT = (x) => { for (const s of TREND_STEPS) if (s >= x - 1e-9) return s; return Math.ceil(x); };
-    const trendTopPct = (data) => {
+    const trendTopPct = (data, limPct = 0) => {
       const prev = Number(data.prevClose);
       let hi = prev; let lo = prev;
       for (const p of data.points) { hi = Math.max(hi, p.price, p.avg); lo = Math.min(lo, p.price, p.avg); }
       const raw = Math.max(hi - prev, prev - lo, prev * 0.002) / prev * 100;
       // 与 drawTrend 同步：幅度留 20% 余量再吸附（顶格刻度永远在当日最高价上方）
-      return niceStepT(raw * 1.2 / 4) * 4;
+      const fit = niceStepT(raw * 1.2 / 4) * 4;
+      if (!limPct) return fit;
+      // 与 drawTrend 同步：有涨跌停带时封顶（capPct 取 max(限幅, 实际偏离)）
+      const needPct = hi > prev || lo < prev
+        ? Math.max(((hi - prev) / prev) * 100, ((prev - lo) / prev) * 100)
+        : 0;
+      return Math.min(fit, Math.max(limPct, needPct));
     };
     const pctLabels = (from) => textCalls.slice(from).map(String)
       .filter((t) => /^-?\d+\.\d{2}%$/.test(t));
@@ -1938,6 +2048,49 @@ section('分时图（默认图型）');
           && labels.includes(`${(topPct1 * 3 / 4).toFixed(2)}%`),
         labels.slice(0, 10));
     }
+
+    // ---- 涨跌停：轴缘封顶到涨停价（参考线已按用户要求撤掉，只保留封顶） ----
+    // 用户反馈：涨停就只有 10%，右轴却显示到 16%（「留 20% 余量再吸附」没上限，吸到 16%）。
+    {
+      check('涨跌停带工具会排除指数与港美股（否则指数/港美股也被封顶成 10%）',
+        source.includes('function limitBandOf(code, name, symbol, prev)')
+          && source.includes("/^hk/i.test(sym)")
+          && source.includes("if (/^(sh000|sz399)/i.test(sym)) return null;"), null);
+      check('ETF 的涨跌停价按 0.001 最小价位取整（0.603 的涨停是 0.663 不是 0.66）',
+        source.includes('const tick = ') && source.includes('? 1000 : 100'), null);
+
+      TREND_OVERRIDE = mkTrendLimitUp();
+      clickText('3日');
+      await settle(12);
+      clickText('1日');
+      await settle(14);
+      const labels = pctLabels(textCalls.length - 160);
+      check('涨停日轴缘封顶到 ±10.00%（不再被「留余量吸附」吸到 12%/16%）',
+        labels.includes('10.00%') && labels.includes('-10.00%'),
+        { got: labels.slice(0, 10) });
+      check('涨停日轴不再出现超过涨停幅度的刻度',
+        !labels.includes('12.00%') && !labels.includes('-12.00%')
+          && !labels.includes('16.00%') && !labels.includes('-16.00%'),
+        labels.slice(0, 10));
+      TREND_OVERRIDE = null;
+
+      // 参考线（涨停价/跌停价两条虚线 + Y 轴额外刻度）已按用户要求整体撤掉；
+      // 普通日子轴上也不该再出现「涨停 / 跌停」这类文字。
+      await settle(14);
+      const normalTexts = textCalls.slice(-160).map(String);
+      check('图上不再画涨停价/跌停价参考线（普通日子也没有「涨停」字样）',
+        !normalTexts.some((t) => /涨停/.test(t)),
+        normalTexts.filter((t) => /涨停/.test(t)));
+      check('图上不再画涨停价/跌停价参考线（普通日子也没有「跌停」字样）',
+        !normalTexts.some((t) => /跌停/.test(t)),
+        normalTexts.filter((t) => /跌停/.test(t)));
+      check('分时图不再引用 limitBandOf 画线（只用于封顶）',
+        !source.includes('`涨停 ${fmtPrice(band.up)}`'), null);
+      check('K 线图不再接收 code/name/symbol（参考线撤掉后不用算涨跌停价）',
+        source.includes('function KLineChart({ candles, height = 300, title, onNeedMore, cost = null, shares = 0, sub = \'none\' })'),
+        null);
+    }
+
 
     // ---- 横轴：固定交易时段（午休折成一处），盘中的曲线右边留白 ----
     // 旧实现是「按第几个点均分」：每来一分钟的数据，整条曲线就被重新挤一遍，
@@ -2671,15 +2824,47 @@ section('时间轴：带年份 + 拖动跟手 + 跨年日期轴');
 }
 
 
-section('成本线（持仓时画在图上）');
+section('成本线（只在 K 线里画，分时里不画）');
 {
-  // 选中的是贵州茅台：100 股，成本 1500，现价 1680.5 -> 必须画出成本线
-  const costTexts = textCalls.filter((t) => t.includes('成本'));
-  check('图上写了成本价', costTexts.length > 0, costTexts.slice(-4));
-  check('成本标签带具体价格', costTexts.some((t) => /1,?500/.test(t)), costTexts.slice(-4));
+  // 先把选中行切回贵州茅台：100 股，成本 1500，现价 1680.5 —— 后面几段都用它
+  const trs0 = collect(tree).filter((n) => n.tag === 'tr' && typeof n.props.onClick === 'function');
+  const rowM0 = trs0.find((n) => /贵州茅台/.test(allText(n.kids)));
+  if (rowM0) {
+    rowM0.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await settle(12);
+  }
+  check('选中贵州茅台（成本 1500）', !!rowM0, trs0.length);
+
+  // K 线图必须画出成本线
+  check('切到 K 线', clickText('K线'));
+  await settle(14);
+  const kBefore = textCalls.length - 1;
+  const kCosts = textCalls.slice(-160).map(String).filter((t) => /^成本 /.test(t));
+  void kBefore;
+  check('K 线图上写了成本价', kCosts.length > 0, textCalls.slice(-6).filter((t) => /成本/.test(String(t))));
+  check('成本标签带具体价格', kCosts.some((t) => /1,500/.test(t)), kCosts);
   check('面板里也有成本摘要行', /成本/.test(allText(tree)), null);
   const costCells = collect(tree).filter((n) => n.props && String(n.props.className || '').includes('dst-cost'));
   check('成本相关样式类生效', costCells.length > 0, costCells.map((n) => n.props.className).slice(0, 4));
+
+  // 分时图不该画成本线（用户要求成本线只在 K 线里展示）
+  const tBefore = textCalls.length;
+  check('切到分时图', clickText('分时'));
+  await settle(14);
+  const trendTexts = textCalls.slice(tBefore).map(String);
+  check('分时图里不画成本线（没有「成本 xxx」标签）',
+    !trendTexts.some((t) => /^成本 /.test(t)), trendTexts.filter((t) => /成本/.test(t)));
+  check('分时图仍然正常画出来（有价格刻度）',
+    trendTexts.some((t) => /^-?[\d,]+\.\d{2}$/.test(t)), trendTexts.slice(-8));
+  check('分时纵轴不再为成本线撑开（轴缘不因成本 1500 而拉宽）',
+    !trendTexts.some((t) => /^[+]?[1-9]\d\.00%$/.test(t) && Number(t.replace('%', '')) > 20),
+    trendTexts.filter((t) => /%$/.test(t)).slice(-12));
+
+  // 切回 K 线，后面的用例还要用
+  check('切回 K 线', clickText('K线'));
+  await settle(14);
+  check('切回 K 线后成本线又出现了', textCalls.slice(-160).some((t) => /^成本 /.test(String(t))),
+    textCalls.slice(-40).filter((t) => /成本/.test(String(t))));
 }
 
 section('出轴成本标签贴左端（摊薄概念已移除，成本价由流水自动维护）');
@@ -2854,6 +3039,113 @@ section('交易流水');
     check('点「全部」恢复两只标的的流水', /平安银行/.test(allText(tbl2)) && /贵州茅台/.test(allText(tbl2)), null);
   }
   check('筛选胶囊样式已声明', styleTags[0] && /\.dst-symfilter\{/.test(styleTags[0].textContent), null);
+}
+
+section('模拟盘（纸交易）');
+{
+  check('切到模拟盘标签页', clickText('模拟盘'));
+  await settle(12);
+  check('请求了模拟盘接口', fetchLog.some((u) => u.includes('/sim/state')), null);
+  const txt = allText(tree);
+  check('显示剩余现金', /现金/.test(txt), null);
+  check('显示市值与总资产', /市值/.test(txt) && /总资产/.test(txt), null);
+  check('显示已实现盈亏', /已实现/.test(txt), null);
+  check('列出模拟持仓', /通信ETF华夏/.test(txt), null);
+  check('持仓表有成本/现价列', /成本/.test(txt) && /现价/.test(txt), null);
+  check('有「模拟成交」按钮', collect(tree).some((n) => n.tag === 'button' && allText(n.kids).includes('模拟成交')));
+  let err = null;
+  try { clickText('模拟成交'); } catch (e) { err = e; }
+  await settle(6);
+  check('空表单模拟成交不抛错', err === null, err && err.message);
+  check('空表单给出错误提示', /请填写代码或名称/.test(allText(tree)), null);
+
+  // 填一笔买入并提交：表单输入顺序 = 代码 / 价格 / 股数 / 手续费 / 日期
+  const form = findByClass(tree, 'dst-form')[0];
+  const fins = collect(form).filter((n) => n.tag === 'input');
+  check('模拟盘表单有 5 个输入', fins.length === 5, fins.length);
+  const setIn = (el, v) => el.props.onChange({ target: { value: v } });
+  if (fins.length >= 3) { setIn(fins[0], 'sh515050'); setIn(fins[1], '0.68'); setIn(fins[2], '1000'); }
+  const saveBefore = fetchLog.filter((u) => u.includes('/sim/save')).length;
+  const logBefore = simLog.length;
+  // 受控输入改完会重渲染，按钮节点每次都重建——先 settle 再现取最新的提交按钮，
+  // 不然点到的还是旧闭包（state 还是空串，点了只会报校验错）。
+  await settle(4);
+  const submitBtn = collect(tree).find((n) => n.tag === 'button'
+    && allText(n.kids).trim() === '模拟成交');
+  check('找得到最新的提交按钮', !!submitBtn);
+  if (submitBtn) submitBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await settle(8);
+  check('模拟成交请求 /sim/save', fetchLog.filter((u) => u.includes('/sim/save')).length === saveBefore + 1, null);
+  check('请求体是买入 0.68 × 1000 股', (() => {
+    const p = simLog[logBefore];
+    return p && p.side === 'buy' && p.shares === 1000 && Math.abs(p.price - 0.68) < 1e-9 && p.symbol === 'sh515050';
+  })(), simLog[logBefore]);
+  check('成交后给出提示', /模拟买入成功/.test(allText(tree)), null);
+
+  // 删除一笔：面板头部的收起按钮也是「✕」，按 title 精确定位流水行的删除钮
+  const rmBefore = fetchLog.filter((u) => u.includes('/sim/remove')).length;
+  const delBtn = collect(tree).find((n) => n.tag === 'button'
+    && String(n.props.title || '').includes('删除这笔模拟成交'));
+  check('模拟流水行有删除按钮', !!delBtn);
+  if (delBtn) { delBtn.props.onClick({}); await settle(8); }
+  check('删除请求 /sim/remove', fetchLog.filter((u) => u.includes('/sim/remove')).length === rmBefore + 1, null);
+
+  // 清空
+  const clrBefore = fetchLog.filter((u) => u.includes('/sim/clear')).length;
+  check('有「清空模拟盘」按钮', clickText('清空模拟盘'));
+  await settle(8);
+  check('清空请求 /sim/clear', fetchLog.filter((u) => u.includes('/sim/clear')).length === clrBefore + 1, null);
+  check('清空后提示无记录', /还没有模拟成交记录/.test(allText(tree)), null);
+  check('说明强调不影响真实持仓', /不影响真实持仓/.test(allText(tree)), null);
+}
+
+section('财报 / 除权日历');
+{
+  check('切到日历标签页', clickText('日历'));
+  await settle(12);
+  check('请求了日历接口', fetchLog.some((u) => u.includes('/calendar')), null);
+  let txt = allText(tree);
+  check('组合视野列出茅台分红事件', /每股派现 28\.0242 元/.test(txt), null);
+  check('事件带类型徽标（除权除息）', /除权除息/.test(txt), null);
+  check('事件带类型徽标（业绩预告）', /业绩预告/.test(txt), null);
+  check('事件带类型徽标（解禁）', /解禁/.test(txt), null);
+  check('无事件的标的也列出', /平安银行/.test(txt), null);
+  check('说明标注数据来源', /东方财富/.test(txt), null);
+
+  // 单标的查询
+  const calForm = findByClass(tree, 'dst-form')[0];
+  const cin = collect(calForm).find((n) => n.tag === 'input');
+  check('日历有单标的输入框', !!cin);
+  if (cin) cin.props.onChange({ target: { value: 'sh600519' } });
+  const symBefore = fetchLog.filter((u) => u.includes('/calendar') && u.includes('symbol=')).length;
+  clickText('查询');
+  await settle(8);
+  check('单标的请求带 symbol', fetchLog.filter((u) => u.includes('/calendar') && u.includes('symbol=')).length === symBefore + 1,
+    fetchLog.filter((u) => u.includes('/calendar')).slice(-2));
+  txt = allText(tree);
+  check('单标的头显示条数统计', /分红 1 条/.test(txt) && /业绩预告 1 条/.test(txt) && /解禁 0 条/.test(txt), txt);
+  check('单标的不再显示其它标的', !/中天科技/.test(txt), null);
+  check('单标的只显示它的事件', !/限售股解禁 1\.2 亿股/.test(allText(tree)), null);
+}
+
+section('ETF 信息行（IOPV / 溢价 / 净值）');
+{
+  // 静态契约：ETF 行只在 isEtfCode(code) 时渲染，且引用 iopv/premiumPct/nav 三个字段
+  check('ETF 信息行走 isEtfCode 判断', /isEtfCode\(selectedPos\.code\)/.test(code), null);
+  check('ETF 信息行引用 IOPV/溢价/净值', code.includes("'IOPV'") && code.includes("'溢价") && code.includes("'净值'"), null);
+  check('isEtfCode 覆盖沪 5xxxxx 与深 15x/16x/18x', /\/\^\(5\\d\{5\}\|1\[568\]\\d\{4\}\)\$\//.test(code), null);
+  check('ETF 信息行样式已声明', styleTags[0] && /\.dst-etf-line\{/.test(styleTags[0].textContent), null);
+
+  // 运行时：非 ETF（茅台 600519）选中时不出现 ETF 行
+  check('切回持仓标签页', clickText('持仓'));
+  await settle(10);
+  const row = collect(tree).find((n) => n.tag === 'tr' && typeof n.props.onClick === 'function'
+    && allText(n.kids).includes('贵州茅台'));
+  if (row) {
+    row.props.onClick({ preventDefault() {}, stopPropagation() {} });
+    await settle(10);
+    check('非 ETF 选中时不渲染 ETF 信息行', findByClass(tree, 'dst-etf-line').length === 0, null);
+  }
 }
 
 section('价格预警');
