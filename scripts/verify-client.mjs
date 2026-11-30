@@ -3169,6 +3169,11 @@ section('模拟盘（纸交易）');
   check('有策略交易开关', collect(tree).some((n) => n.tag === 'input' && n.props.title === '策略交易开关'));
   const addRuleBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('添加规则'));
   check('有「添加规则」按钮', !!addRuleBtn);
+  // 点添加规则：写设置后必须重拉 /sim/state，界面才会出新高亮行（回归：曾因不 reload 显得没反应）
+  const stateBefore = fetchLog.filter((u) => u.includes('/sim/state')).length;
+  if (addRuleBtn) { addRuleBtn.props.onClick({}); await settle(8); }
+  check('添加规则触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 4, null);
+  check('添加规则后重拉 /sim/state', fetchLog.filter((u) => u.includes('/sim/state')).length === stateBefore + 1, null);
   const ruleCond = collect(tree).find((n) => n.tag === 'select' && n.props.title === '规则条件');
   check('规则条件选择器已渲染（默认盈亏≤）', !!ruleCond && ruleCond.props.value === 'pnlBelow', ruleCond && ruleCond.props.value);
   const ruleMode = collect(tree).find((n) => n.tag === 'select' && n.props.title === '执行模式');
@@ -3178,7 +3183,7 @@ section('模拟盘（纸交易）');
   const stratBox = collect(tree).find((n) => n.tag === 'input' && n.props.title === '策略交易开关');
   if (stratBox) stratBox.props.onChange({ target: { checked: true } });
   await settle(6);
-  check('策略开关触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 4, null);
+  check('策略开关触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 5, null);
 
   // 手动跑一轮 → POST /sim/auto，完成后提示 + 刷新
   const autoBefore = fetchLog.filter((u) => u.includes('/sim/auto')).length;
