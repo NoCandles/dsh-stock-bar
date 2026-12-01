@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { apply, marketStatus, ROUTE_PREFIX } from '../lib/index.js';
+import { PortfolioStore } from '../lib/store.js';
 
 const OFFLINE = process.argv.includes('--offline');
 
@@ -1009,6 +1010,23 @@ section('模拟盘 /sim —— 纸交易全流程');
   } else {
     check('在线时 AI 决策返回结构（ok 或结构化错误）', typeof auto.json.ok === 'boolean', auto.json);
   }
+}
+
+section('策略同日去重（simStrategyFired）');
+{
+  const tmp = path.join(os.tmpdir(), `dsh-sb-fired-${Date.now()}.json`);
+  const st = new PortfolioStore(tmp);
+  check('未标记时不算已触发', st.isStratFired('str1:sh515050', '2026-12-01') === false);
+  await st.markStratFired('str1:sh515050', '2026-12-01');
+  check('标记后同日重复触发被挡', st.isStratFired('str1:sh515050', '2026-12-01') === true);
+  check('隔一天照常允许触发', st.isStratFired('str1:sh515050', '2026-12-02') === false);
+  check('别的规则/标的不受影响', st.isStratFired('str2:sh600519', '2026-12-01') === false);
+  await st.markStratFired('str2:sh600519', '2026-12-02');
+  check('标新一天时旧一天的记录被清（表不膨胀）', st.isStratFired('str1:sh515050', '2026-12-01') === false);
+  const disk = JSON.parse(fs.readFileSync(tmp, 'utf8'));
+  check('触发日落盘持久（重启不复活）', disk.simStrategyFired && disk.simStrategyFired['str2:sh600519'] === '2026-12-02',
+    disk.simStrategyFired);
+  fs.rmSync(tmp, { force: true });
 }
 
 section('财报/除权日历 /calendar');

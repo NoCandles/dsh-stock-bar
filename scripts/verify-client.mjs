@@ -3272,6 +3272,45 @@ section('模拟盘（纸交易）');
   if (runBtn) { runBtn.props.onClick({}); await settle(10); }
   check('手动决策请求 /sim/auto', fetchLog.filter((u) => u.includes('/sim/auto')).length === autoBefore + 1, null);
   check('决策完成后给出提示', /AI 决策完成：1 笔成交 \/ 2 条决策/.test(allText(tree)), allText(tree).slice(0, 200));
+
+  /* 标的筛选 pill：成交表与决策表共用（用户问「为什么上下都展示买卖数据」→ 加一键只看一只票） */
+  SIM_STATE.trades.unshift(
+    { id: 'sfA', symbol: 'sh515050', name: '通信ETF华夏', side: 'buy', price: 0.605, shares: 2000, fee: 5, date: '2026-11-28', at: 3 },
+  );
+  {
+    // 借「刷新」重拉 /sim/state（mock 里 clear 后 trades 曾被清空）
+    const refBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+    if (refBtn) { refBtn.props.onClick({}); await settle(8); }
+    const sfBtns = () => collect(tree).filter((n) => n.tag === 'button'
+      && String(n.props.className || '').includes('dst-sf'));
+    check('成交表与决策表同时渲染（成交行可见）', /AI 决策记录/.test(allText(tree)) && /2026-11-28/.test(allText(tree)), null);
+    check('表头说明各自职责', /一个记「为什么」、一个记「钱」/.test(allText(tree)), null);
+    const pills = sfBtns();
+    check('模拟盘出现标的筛选胶囊', pills.length === 3, pills.map((n) => allText(n.kids)));
+    const robo = pills.find((n) => !/全部|通信ETF华夏/.test(allText(n.kids)));
+    check('胶囊 title 说明同时过滤两表', !!robo && String(robo.props.title || '').includes('模拟成交与 AI 决策'),
+      robo && robo.props.title);
+    if (robo) {
+      robo.props.onClick({});
+      await settle(8);
+      const txt = allText(tree);
+      check('选 sh562360：无它的成交时给引导文案', /这只标的还没有模拟成交，点「全部」/.test(txt), null);
+      check('选 sh562360：决策表只剩它的观望记录', /短线冲高明显/.test(txt) && !/已成交/.test(txt), txt.slice(0, 200));
+    }
+    const comms = () => sfBtns().find((n) => allText(n.kids).includes('通信ETF华夏'));
+    if (comms()) {
+      comms().props.onClick({});
+      await settle(8);
+      const txt = allText(tree);
+      check('选通信ETF华夏：成交表出它的记录', /2026-11-28/.test(txt), null);
+      check('选通信ETF华夏：决策只剩它，其它标的观望被滤掉', /已成交/.test(txt) && !/短线冲高明显/.test(txt), null);
+      comms().props.onClick({});
+      await settle(8);
+      const back = allText(tree);
+      check('再点一次取消筛选恢复全部', /已成交/.test(back) && /短线冲高明显/.test(back) && /2026-11-28/.test(back), null);
+    }
+    SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== 'sfA');
+  }
 }
 
 section('财报 / 除权日历');
