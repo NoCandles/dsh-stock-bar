@@ -1031,12 +1031,27 @@ section('策略同日去重（simStrategyFired）');
   fs.rmSync(tmp, { force: true });
 }
 
-section('AI 决策记录：上限与单独清空');
+section('AI 决策记录：去重、上限与单独清空');
 {
   const tmp = path.join(os.tmpdir(), `dsh-sb-dec-${Date.now()}.json`);
   const st = new PortfolioStore(tmp);
   await st.addSimTrade({ symbol: 'sh515050', side: 'buy', price: 0.61, shares: 1000, fee: 5 });
-  for (let i = 0; i < 205; i++) await st.addSimDecision({ symbol: 'sh515050', action: 'hold', reason: `r${i}` });
+  await st.addSimDecision({ symbol: 'sh600000', action: 'hold', reason: '旧观望' });
+  await st.addSimDecision({ symbol: 'sh600000', action: 'hold', reason: '新观望' });
+  const ma6 = st.simDecisions.filter((d) => d.symbol === 'sh600000');
+  check('未成交的观望同一标的只留最新一条', ma6.length === 1 && ma6[0].reason === '新观望', ma6.length);
+  await st.addSimDecision({ symbol: 'sh600519', action: 'hold', reason: '茅台观望' });
+  check('不同标的的观望各自保留', st.simDecisions.length === 2, st.simDecisions.length);
+  await st.addSimDecision({ symbol: 'sh600519', action: 'buy', side: 'buy', executed: true, reason: '低吸' });
+  await st.addSimDecision({ symbol: 'sh600519', action: 'hold', reason: '买后观望' });
+  const sd519 = st.simDecisions.filter((d) => d.symbol === 'sh600519');
+  check('成交记录不被后续观望挤掉', sd519.length === 2 && sd519.some((d) => d.executed), sd519.length);
+  await st.addSimDecision({ symbol: 'sh515050', action: 'buy', error: '资金不足' });
+  await st.addSimDecision({ symbol: 'sh515050', action: 'buy', error: '现金不足' });
+  const sf = st.simDecisions.filter((d) => d.symbol === 'sh515050');
+  check('未成交的失败尝试同样只留最新', sf.length === 1 && sf[0].error === '现金不足', sf.length);
+  // 成交类不去重，用 205 条成交决策刷出截断，验证 200 上限仍然生效
+  for (let i = 0; i < 205; i++) await st.addSimDecision({ symbol: 'sh515050', action: 'buy', executed: true, reason: `r${i}` });
   check('决策记录封顶 200 条（超出自动丢最旧）', st.simDecisions.length === 200, st.simDecisions.length);
   check('留下的是最新的（r204 在首位）', st.simDecisions[0].reason === 'r204', st.simDecisions[0].reason);
   const n = await st.clearSimDecisions();

@@ -3288,7 +3288,7 @@ section('模拟盘（纸交易）');
     const sfBtns = () => collect(tree).filter((n) => n.tag === 'button'
       && String(n.props.className || '').includes('dst-sf'));
     check('成交表与决策表同时渲染（成交行可见）', /AI 决策记录/.test(allText(tree)) && /2026-11-28/.test(allText(tree)), null);
-    check('表头说明各自职责', /一个记「为什么」、一个记「钱」/.test(allText(tree)), null);
+    check('表头说明各自职责', /上方流水表记「钱」，这里记「为什么」/.test(allText(tree)), null);
     const pills = sfBtns();
     check('模拟盘出现标的筛选胶囊', pills.length === 3, pills.map((n) => allText(n.kids)));
     const robo = pills.find((n) => !/全部|通信ETF华夏/.test(allText(n.kids)));
@@ -3322,7 +3322,8 @@ section('模拟盘（纸交易）');
     const refBtn3 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
     if (refBtn3) { refBtn3.props.onClick({}); await settle(8); }
     check('清空前决策表与成交行都在', /AI 决策记录/.test(allText(tree)) && /2026-12-01/.test(allText(tree)), null);
-    check('说明写明 200 条上限', /最多留 200 条/.test(allText(tree)), null);
+    check('说明写明 200 条上限', /最多 200 条/.test(allText(tree)), null);
+    check('说明写明未成交只留最新一条', /只留最新一条/.test(allText(tree)), null);
     const decBefore = fetchLog.filter((u) => u.includes('/sim/decisions/clear')).length;
     const clrDecBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('清空记录'));
     check('决策表头有「清空记录」按钮', !!clrDecBtn);
