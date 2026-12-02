@@ -608,6 +608,10 @@ function fakeFetch(url, init = {}) {
     SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== patch.id);
     body = { ok: true };
   }
+  else if (u.includes('/sim/decisions/clear')) {
+    SIM_STATE.decisions = [];
+    body = { ok: true, cleared: true };
+  }
   else if (u.includes('/sim/clear')) {
     SIM_STATE.trades = [];
     body = { ok: true, cleared: true };
@@ -3310,6 +3314,23 @@ section('模拟盘（纸交易）');
       check('再点一次取消筛选恢复全部', /已成交/.test(back) && /短线冲高明显/.test(back) && /2026-11-28/.test(back), null);
     }
     SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== 'sfA');
+  }
+
+  /* 单独清空 AI 决策记录（用户反馈：决策记录越来越多）：只清决策、成交流水不动 */
+  {
+    SIM_STATE.trades.unshift({ id: 'dcKeep', symbol: 'sh515050', name: '通信ETF华夏', side: 'buy', price: 0.61, shares: 100, fee: 5, date: '2026-12-01', at: 9 });
+    const refBtn3 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+    if (refBtn3) { refBtn3.props.onClick({}); await settle(8); }
+    check('清空前决策表与成交行都在', /AI 决策记录/.test(allText(tree)) && /2026-12-01/.test(allText(tree)), null);
+    check('说明写明 200 条上限', /最多留 200 条/.test(allText(tree)), null);
+    const decBefore = fetchLog.filter((u) => u.includes('/sim/decisions/clear')).length;
+    const clrDecBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('清空记录'));
+    check('决策表头有「清空记录」按钮', !!clrDecBtn);
+    if (clrDecBtn) { clrDecBtn.props.onClick({}); await settle(8); }
+    check('清空请求 /sim/decisions/clear', fetchLog.filter((u) => u.includes('/sim/decisions/clear')).length === decBefore + 1, null);
+    check('清空后决策表消失', !/AI 决策记录/.test(allText(tree)), null);
+    check('清空后成交流水保留', /2026-12-01/.test(allText(tree)), null);
+    SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== 'dcKeep');
   }
 }
 

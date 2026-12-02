@@ -199,7 +199,7 @@ const ROUTE_LIST = [
   '/trades/save', '/trades/remove', '/trades/clear', '/trades/apply',
   '/alerts/save', '/alerts/remove', '/alerts/ack', '/alerts/history', '/alerts/history/clear',
   '/equity', '/equity/clear',
-  '/sim/state', '/sim/save', '/sim/remove', '/sim/clear', '/sim/auto',
+  '/sim/state', '/sim/save', '/sim/remove', '/sim/clear', '/sim/decisions/clear', '/sim/auto',
   '/calendar',
   '/ai/models', '/ai/analyze', '/ai/portfolio',
   '/ai/history', '/ai/history/get', '/ai/history/remove', '/ai/history/clear', '/ai/chat', '/ai/verdict', '/ai/plan',
@@ -990,6 +990,8 @@ section('模拟盘 /sim —— 纸交易全流程');
   check('删除后只剩 1 笔', after.json.trades.length === 1, after.json.trades.length);
   const clr = await call(ctx, '/sim/clear', { method: 'POST', body: {} });
   check('清空模拟盘成功', clr.json.ok === true && clr.json.cleared === 1, clr.json);
+  const dc = await call(ctx, '/sim/decisions/clear', { method: 'POST', body: {} });
+  check('单独清空决策记录接口已注册（空表返回 0）', dc.status === 200 && dc.json.ok === true && dc.json.cleared === 0, dc.json);
   const empty = await call(ctx, '/sim/state');
   check('清空后现金回到初始资金', empty.json.account.cash === 100000 && empty.json.account.positions.length === 0,
     { cash: empty.json.account.cash });
@@ -1026,6 +1028,21 @@ section('策略同日去重（simStrategyFired）');
   const disk = JSON.parse(fs.readFileSync(tmp, 'utf8'));
   check('触发日落盘持久（重启不复活）', disk.simStrategyFired && disk.simStrategyFired['str2:sh600519'] === '2026-12-02',
     disk.simStrategyFired);
+  fs.rmSync(tmp, { force: true });
+}
+
+section('AI 决策记录：上限与单独清空');
+{
+  const tmp = path.join(os.tmpdir(), `dsh-sb-dec-${Date.now()}.json`);
+  const st = new PortfolioStore(tmp);
+  await st.addSimTrade({ symbol: 'sh515050', side: 'buy', price: 0.61, shares: 1000, fee: 5 });
+  for (let i = 0; i < 205; i++) await st.addSimDecision({ symbol: 'sh515050', action: 'hold', reason: `r${i}` });
+  check('决策记录封顶 200 条（超出自动丢最旧）', st.simDecisions.length === 200, st.simDecisions.length);
+  check('留下的是最新的（r204 在首位）', st.simDecisions[0].reason === 'r204', st.simDecisions[0].reason);
+  const n = await st.clearSimDecisions();
+  check('单独清空返回清掉的条数', n === 200, n);
+  check('清空后决策为空', st.simDecisions.length === 0);
+  check('成交流水不受影响', st.simTrades.length === 1, st.simTrades.length);
   fs.rmSync(tmp, { force: true });
 }
 
