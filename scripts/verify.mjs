@@ -280,6 +280,15 @@ section('POST /settings/save');
   check('时间点全非法时回落到默认值', r5.json.settings.autoTrackTimes === '09:35,10:30,11:30,13:35,14:30,15:05',
     r5.json.settings.autoTrackTimes);
   await call(ctx, '/settings/save', { method: 'POST', body: { refreshMs: 5000, scroll: true } });
+  // 回归：showSim/showCalendar 必须能落库。宿主默认表缺这两个键时 patchSettings 会
+  // 把它们丢掉，客户端一检测到「键没存上」就误报「宿主待重启」（用户点模拟盘/日历
+  // 标签页的「隐藏」就中招，流水标签页没事——showTrades 一直都在表里）。
+  const r6 = await call(ctx, '/settings/save', { method: 'POST', body: { showSim: false, showCalendar: false } });
+  check('模拟盘开关能保存', r6.json.settings.showSim === false, r6.json.settings.showSim);
+  check('日历开关能保存', r6.json.settings.showCalendar === false, r6.json.settings.showCalendar);
+  const r7 = await call(ctx, '/settings/save', { method: 'POST', body: { showSim: true, showCalendar: true } });
+  check('开关能开回来', r7.json.settings.showSim === true && r7.json.settings.showCalendar === true,
+    r7.json.settings);
 }
 
 section('盘前计划设置');
@@ -1061,6 +1070,23 @@ section('AI 决策记录：去重、上限与单独清空');
   fs.rmSync(tmp, { force: true });
 }
 
+section('成交流水自带一句话原因（note 随单落盘，重启不丢）');
+{
+  const tmp = path.join(os.tmpdir(), `dsh-sb-why-${Date.now()}.json`);
+  const st = new PortfolioStore(tmp);
+  await st.addSimTrade({ symbol: 'sh515050', side: 'buy', price: 0.61, shares: 1000, fee: 5,
+    note: 'AI：缩量回踩成本线企稳' });
+  check('成交单写入 note', st.simTrades[0].note === 'AI：缩量回踩成本线企稳', st.simTrades[0].note);
+  const disk = JSON.parse(fs.readFileSync(tmp, 'utf8'));
+  check('note 随流水落盘', disk.simTrades[0].note === 'AI：缩量回踩成本线企稳', null);
+  const st2 = new PortfolioStore(tmp);
+  await st2.ensureLoaded();
+  check('重载后原因仍在', st2.simTrades[0].note === 'AI：缩量回踩成本线企稳', null);
+  await st2.addSimTrade({ symbol: 'sh515050', side: 'buy', price: 0.6, shares: 1000, fee: 5 });
+  check('不带 note 时默认空串（老数据兼容）', st2.simTrades.find((t) => t.price === 0.6).note === '', null);
+  fs.rmSync(tmp, { force: true });
+}
+
 section('财报/除权日历 /calendar');
 {
   if (OFFLINE) {
@@ -1436,7 +1462,7 @@ section('AI 分析：3日K 聚合 + 自动设预警 + 计划快照（本地打�
     check('meta 标出 3日K', r.lines[0].meta.has.includes('3日K指标'), r.lines[0].meta.has);
 
     check('done 带回结构化计划', done.plan && done.plan.stance === '偏多' && done.plan.levels.length === 2, done.plan);
-    check('done 带回 prompt 版本', done.promptVersion === 'stock-analysis-v5', done.promptVersion);
+    check('done 带回 prompt 版本', done.promptVersion === 'stock-analysis-v6', done.promptVersion);
     check('关键价位自动转成两条预警', done.alerts === 2 && Array.isArray(done.alertIds) && done.alertIds.length === 2, done.alerts);
 
     const st = await call(ctx, '/state');
@@ -1448,7 +1474,7 @@ section('AI 分析：3日K 聚合 + 自动设预警 + 计划快照（本地打�
     check('预警备注标明来自 AI', aiAlerts.every((a) => /^AI /.test(a.note || '')), aiAlerts.map((a) => a.note));
 
     const one = await call(ctx, `/ai/history/get?id=${done.recordId}`);
-    check('历史里存了 prompt 版本', one.json.item.promptVersion === 'stock-analysis-v5', one.json.item.promptVersion);
+    check('历史里存了 prompt 版本', one.json.item.promptVersion === 'stock-analysis-v6', one.json.item.promptVersion);
     check('历史里存了结构化计划', one.json.item.plan && one.json.item.plan.stance === '偏多', one.json.item.plan);
     check('历史里存了数据快照', typeof one.json.item.pack === 'string' && one.json.item.pack.includes('【3日K指标】'),
       one.json.item.pack ? one.json.item.pack.length : one.json.item.pack);
@@ -1600,6 +1626,34 @@ section('AI 分析：失败与边界');
   const empty = await call(ctx, '/ai/analyze', { method: 'POST', body: { symbol } });
   const emptyDone = empty.lines[empty.lines.length - 1];
   check('空回复也是正常的 done，text 为空串', emptyDone.type === 'done' && emptyDone.text === '', emptyDone);
+}
+
+section('AI 价位自动落预警：买入侧档位（v6 补仓/加仓）');
+{
+  const ref = price || 1400;
+  const planText = '### 我的持仓怎么办\n双向都在下面的价位里。\n\n```json\n' + JSON.stringify({
+    stance: '中性', action: '持有',
+    levels: [
+      { label: '支撑', price: Math.round(ref * 0.95) },
+      { label: '补仓', price: Math.round(ref * 0.98) },
+      { label: '加仓', price: Math.round(ref * 1.03) },
+    ],
+  }) + '\n```';
+  ctx.llm = makeFakeLlm({ chunks: [
+    { type: 'text-delta', index: 0, text: planText },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ] });
+  const r = await call(ctx, '/ai/analyze', { method: 'POST', body: { symbol, periods: ['day'], include: { book: false, trend: false, indexes: false } } });
+  const done = r.lines[r.lines.length - 1];
+  check('带买入侧价位的分析正常完成', done.type === 'done' && done.finish === 'stop', done);
+  const disk = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+  const find = (tag) => (disk.alerts || []).find((a) => a.symbol === symbol && new RegExp('AI ' + tag).test(a.note || ''));
+  const aSup = find('支撑'); const aBack = find('补仓'); const aAdd = find('加仓');
+  check('支撑/补仓/加仓三档都自动落了预警', !!aSup && !!aBack && !!aAdd,
+    (disk.alerts || []).filter((a) => a.symbol === symbol).map((a) => a.note));
+  check('卖出侧档位话术不变', !!aSup && /放量跌破减半/.test(aSup.advice || '') && aSup.op === '<=', aSup && aSup.advice);
+  check('补仓档用回补话术（缩量企稳，不是跌破减半）', !!aBack && /缩量企稳再补/.test(aBack.advice || '') && aBack.op === '<=', aBack && aBack.advice);
+  check('加仓档用突破话术且方向朝上', !!aAdd && /放量突破再加/.test(aAdd.advice || '') && aAdd.op === '>=', aAdd && aAdd.advice);
 }
 
 section('卸载');

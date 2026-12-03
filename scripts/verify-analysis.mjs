@@ -14,6 +14,7 @@ import {
   summarizeTrades, summarizeFundFlow, summarizeHoldings, summarizeShares,
   summarizeSector, summarizeFundamentals, buildDataPack, buildMessages, describePack,
   aggregateCandles, parsePlan, stripPlan, PROMPT_VERSION, SYSTEM_PROMPT, parseAutoTimes,
+  OUTPUT_SPEC,
   DEFAULT_KLINE_BARS,
 } from '../lib/analysis.js';
 
@@ -340,7 +341,24 @@ section('结构化计划解析（parsePlan / stripPlan）');
   check('stripPlan 去掉了 json 块', !stripPlan(text).includes('```') && stripPlan(text).includes('偏多'), stripPlan(text));
   check('没有 JSON 时返回 null', parsePlan('只看量能，没有结论块。') === null, null);
   check('坏 JSON 返回 null', parsePlan('```json\n{not json}\n```') === null, null);
-  check('PROMPT_VERSION 升到 v5', PROMPT_VERSION === 'stock-analysis-v5', PROMPT_VERSION);
+  check('PROMPT_VERSION 升到 v6', PROMPT_VERSION === 'stock-analysis-v6', PROMPT_VERSION);
+}
+
+section('输出结构必须双向给价（v6：持仓也要给买入价）');
+{
+  check('持仓段要求买卖两侧都给', OUTPUT_SPEC.includes('卖出侧') && OUTPUT_SPEC.includes('买入侧'), null);
+  check('持仓段明令不许只写卖出侧', OUTPUT_SPEC.includes('不许只写卖出侧'), null);
+  check('持仓段要求写清回补触发条件', OUTPUT_SPEC.includes('回补的触发条件'), null);
+  check('无持仓也要给首仓买入价', OUTPUT_SPEC.includes('首仓买入价'), null);
+  check('levels 枚举含 补仓/加仓', /label 用 [^\n]*补仓[^\n]*加仓/.test(OUTPUT_SPEC), null);
+  // 买入侧价位能活过解析，并落成正确方向的预警
+  const p = parsePlan('```json\n' + JSON.stringify({
+    stance: '中性', action: '持有',
+    levels: [{ label: '支撑', price: 0.68 }, { label: '补仓', price: 0.7 }, { label: '加仓', price: 0.74 }],
+  }) + '\n```');
+  check('补仓缺省推断为跌破提醒 <=', p && p.levels[1].op === '<=', p && JSON.stringify(p.levels[1]));
+  check('加仓缺省推断为涨破提醒 >=', p && p.levels[2].op === '>=', p && JSON.stringify(p.levels[2]));
+  check('卖出侧提醒方向不受影响', p && p.levels[0].op === '<=', p && JSON.stringify(p.levels[0]));
 }
 
 // ---------------------------------------------------------------------------

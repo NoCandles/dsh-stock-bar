@@ -410,7 +410,7 @@ const SIM_STATE = {
   },
   trades: [
     { id: 's1', symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏',
-      side: 'buy', price: 0.67, shares: 10000, fee: 5, date: '2026-11-28', at: 1 },
+      side: 'buy', price: 0.67, shares: 1000, fee: 5, date: '2026-11-28', at: 1 },
     { id: 's2', symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏',
       side: 'sell', price: 0.70, shares: 4000, fee: 5, date: '2026-11-28', at: 2 },
   ],
@@ -3288,7 +3288,38 @@ section('模拟盘（纸交易）');
     const sfBtns = () => collect(tree).filter((n) => n.tag === 'button'
       && String(n.props.className || '').includes('dst-sf'));
     check('成交表与决策表同时渲染（成交行可见）', /AI 决策记录/.test(allText(tree)) && /2026-11-28/.test(allText(tree)), null);
-    check('表头说明各自职责', /上方流水表记「钱」，这里记「为什么」/.test(allText(tree)), null);
+    check('表头说明各自职责', /成交的一句话理由已写进上方流水「理由」列/.test(allText(tree)), null);
+    /* 成交流水的「理由」列：新成交带 note；老流水没 note 时按决策记录反查同笔已成交决策 */
+    check('流水表头有理由列', collect(tree).some((n) => n.tag === 'th' && allText(n.kids).trim() === '理由'), null);
+    check('无原因的历史成交显示占位',
+      collect(tree).some((n) => n.tag === 'td' && String(n.props.className || '').includes('dst-why')
+        && allText(n.kids).trim() === '—'), null);
+    {
+      SIM_STATE.trades.unshift({ id: 'whyOld', symbol: 'sh600519', code: '600519', market: 'SH', name: '贵州茅台',
+        side: 'sell', price: 1420, shares: 100, fee: 5, date: '2026-11-27', at: 0 });
+      SIM_STATE.decisions.unshift({ id: 'whyOldD', at: Date.now(), trigger: 'strategy', action: 'sell', side: 'sell',
+        symbol: 'sh600519', name: '贵州茅台', price: 1420, shares: 100, executed: true,
+        reason: '触发规则：盈亏 ≤ -5%（现价 1420）' });
+      const refW = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+      if (refW) { refW.props.onClick({}); await settle(8); }
+      const whys = () => collect(tree).filter((n) => n.tag === 'td'
+        && String(n.props.className || '').includes('dst-why'));
+      check('老流水按决策反查出成交原因',
+        whys().some((n) => allText(n.kids).includes('触发规则：盈亏 ≤ -5%')), whys().map((n) => allText(n.kids)));
+      check('理由列 title 带全文（窄栏省略号可悬停看全）',
+        whys().some((n) => String(n.props.title || '').includes('现价 1420')), null);
+      SIM_STATE.trades.unshift({ id: 'whyNew', symbol: 'sh600000', code: '600000', market: 'SH', name: '浦发银行',
+        side: 'buy', price: 7.2, shares: 100, fee: 5, date: '2026-12-03', at: 99,
+        note: 'AI：站回 5 日线且量比>1.2，试仓' });
+      const refN = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+      if (refN) { refN.props.onClick({}); await settle(8); }
+      check('带 note 的成交直接显示自带原因',
+        whys().some((n) => allText(n.kids).includes('站回 5 日线')), whys().map((n) => allText(n.kids)));
+      SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== 'whyOld' && t.id !== 'whyNew');
+      SIM_STATE.decisions = SIM_STATE.decisions.filter((d) => d.id !== 'whyOldD');
+      const refW2 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+      if (refW2) { refW2.props.onClick({}); await settle(8); }
+    }
     const pills = sfBtns();
     check('模拟盘出现标的筛选胶囊', pills.length === 3, pills.map((n) => allText(n.kids)));
     const robo = pills.find((n) => !/全部|通信ETF华夏/.test(allText(n.kids)));
