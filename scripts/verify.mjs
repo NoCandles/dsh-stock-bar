@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { apply, marketStatus, ROUTE_PREFIX } from '../lib/index.js';
-import { PortfolioStore } from '../lib/store.js';
+import { PortfolioStore, computePosition, computeSimAccount, computeTotals } from '../lib/store.js';
 
 const OFFLINE = process.argv.includes('--offline');
 
@@ -853,6 +853,17 @@ section('老版本数据文件迁移（升级不能丢持仓）');
   const synced = await s.syncAlerts(new Map());
   check('syncAlerts 在空预警上不炸', synced && Array.isArray(synced.alerts) && synced.alerts.length === 0);
 
+  // 取价失败（price=0/null）时不能把「跌破 x」的预警全打成命中
+  {
+    const aPx = { symbol: 'sh515050', kind: 'price', op: '<=', value: 0.68, enabled: true };
+    check('预警：price=0 不判命中', evalAlert(aPx, { price: 0 }).hit === false, evalAlert(aPx, { price: 0 }));
+    check('预警：price=null 不判命中', evalAlert(aPx, { price: null }).hit === false, null);
+    check('预警：无行情对象不判命中', evalAlert(aPx, null).hit === false, null);
+    check('预警：正常价照常判命中', evalAlert(aPx, { price: 0.67 }).hit === true, null);
+    const aPct = { symbol: 'sh515050', kind: 'pct', op: '<=', value: -2, enabled: true };
+    check('涨跌幅预警：0% 照常判断（0 是合法的涨跌幅）', evalAlert(aPct, { changePct: -2.5 }).hit === true, null);
+  }
+
   // 预警防抖：价格在阈值附近来回穿时不能反复触发
   {
     const dirH = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-hyst-'));
@@ -957,6 +968,54 @@ section('缓存不会无限膨胀（LRU 上限）');
     check(`部分请求未成功（${okCount}/210），只验证上界`, c1.search <= 200, c1.search);
   }
   check('K 线缓存也受同一上限约束', c1.kline <= 200, c1.kline);
+}
+
+section('估值兜底：取不到行情时不能按 0 元算（回归 -100%）');
+{
+  // 复现用户报的问题：上游返回 price:null / 0，早期代码 Number(null)===0 → 市值 0、盈亏 -100%
+  const trades = [
+    { id: 't1', symbol: 'sz159168', code: '159168', market: 'SZ', name: '有色ETF', side: 'buy', price: 0.64, shares: 1000, fee: 5, date: '2026-11-30' },
+  ];
+  const avgCost = (0.64 * 1000 + 5) / 1000;
+  const cases = [
+    ['完全没有行情行', null],
+    ['price 为 null（代码不存在/停牌）', { price: null }],
+    ['price 为 undefined', { price: undefined }],
+    ['price 为 0（停牌占位）', { price: 0 }],
+    ['price 为字符串 0', { price: '0' }],
+    ['price 为 NaN', { price: NaN }],
+  ];
+  for (const [label, quote] of cases) {
+    const acct = computeSimAccount(trades, 10000, quote ? new Map([['sz159168', quote]]) : new Map());
+    const p = acct.positions[0];
+    check(`${label}：现价回落到成本价`, Math.abs(p.price - avgCost) < 1e-6, { price: p.price, avgCost });
+    check(`${label}：市值不为 0`, Math.abs(p.marketValue - Math.round(avgCost * 1000 * 100) / 100) < 0.02,
+      { marketValue: p.marketValue });
+    check(`${label}：盈亏不为 -100%`, Math.abs(p.pnlPct) < 0.01, { pnlPct: p.pnlPct });
+    check(`${label}：标了 priceStale 且计入 staleCount`, p.priceStale === true && acct.staleCount === 1,
+      { priceStale: p.priceStale, staleCount: acct.staleCount });
+    check(`${label}：总资产 = 现金 + 成本`, Math.abs(acct.totalAssets - (acct.cash + p.marketValue)) < 0.02,
+      { totalAssets: acct.totalAssets, cash: acct.cash, marketValue: p.marketValue });
+  }
+  // 正常行情不能被误判成 stale
+  const live = computeSimAccount(trades, 10000, new Map([['sz159168', { price: 0.627 }]]));
+  const lp = live.positions[0];
+  check('正常行情：用实时价、不标 stale', lp.price === 0.627 && lp.priceStale === false && live.staleCount === 0,
+    { price: lp.price, priceStale: lp.priceStale, staleCount: live.staleCount });
+  check('正常行情：盈亏随现价浮动', lp.pnl < 0 && lp.pnlPct > -3, { pnl: lp.pnl, pnlPct: lp.pnlPct });
+
+  // 真实持仓那条链（computePosition + computeTotals）也有同类问题
+  const item = { symbol: 'sh510300', code: '510300', market: 'SH', name: '沪深300ETF', shares: 100, cost: 4.2 };
+  const pos0 = computePosition(item, { price: 0, prevClose: 4.3, name: '沪深300ETF' });
+  check('真实持仓：price=0 视为无行情', pos0.price === null && pos0.marketValue === null, { price: pos0.price });
+  const tot0 = computeTotals([pos0]);
+  check('真实持仓：无行情的持仓不计入总市值', tot0.hasPosition === false && tot0.marketValue === 0, tot0);
+  const posLive = computePosition(item, { price: 4.31, prevClose: 4.3, name: '沪深300ETF' });
+  check('真实持仓：正常价照常计算', Math.abs(posLive.marketValue - 431) < 0.01 && posLive.pnlPct != null,
+    posLive.marketValue);
+  const totLive = computeTotals([posLive]);
+  check('真实持仓：正常价计入总市值', Math.abs(totLive.marketValue - 431) < 0.01 && totLive.hasPosition === true,
+    totLive.marketValue);
 }
 
 section('模拟盘 /sim —— 纸交易全流程');

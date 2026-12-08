@@ -21,7 +21,7 @@ A stock ticker strip pinned to the top of the DSH window: quotes, holdings, char
 - **Ledger** — trade history, realized P&L; recording a buy/sell automatically updates the position's shares and cost (weighted average on buys, gains/losses diluted into the remaining shares, same as brokers); cost stays hand-editable
 - **Alerts** — price or percentage thresholds with a toast; duplicate conditions merge on save and the same alert re-fires at most once an hour; **every trigger is kept in a history table** (time / name / condition / price, clearable); both the alerts and trades pages can be filtered per symbol
 - **AI review** — uses the models already configured in DSH (provider → model picker), streamed output; the data pack also includes **sector attribution** (industry/concept boards of the day with main inflow and breadth, plus the stock's excess vs its primary board; ETFs borrow their top holding's boards) and a **fundamentals snapshot** (PE/PB/ROE/margins/YoY, latest reported quarter)
-- **Sidebar page (optional)** — with [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar) installed, the same panel also opens as a "股票" tab in the right sidebar, sharing holdings and settings with the top strip; polling pauses while the tab is hidden
+- **Sidebar page** — the same panel also opens as a "股票" tab in the right sidebar, sharing holdings and settings with the top strip; polling pauses while the tab is hidden. It works in DSH's own right sidebar ("＋ New tab → 股票", or from the sidebar's getting-started list); with [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar) installed both entry points coexist
 
 ## Install
 
@@ -45,7 +45,7 @@ dsh plugin --profile desktop remove dsh-stock-bar
 
 Click any symbol in the top strip to open the panel: Holdings / Watchlist / Add / AI review / Trades / Alerts / Settings. Share counts and cost prices are edited inline in the table; table headers sort, there is a code/name search box, and a summary row sits at the bottom.
 
-With `dsh-better-sidebar` installed, a "股票" tab also appears in the right sidebar (same components as the top strip; polling pauses while the tab is hidden).
+A "股票" tab also appears in the right sidebar (same components as the top strip; polling pauses while the tab is hidden): open it from DSH's own sidebar via "＋ New tab → 股票". `dsh-better-sidebar` keeps working too, both entry points side by side.
 
 ## Self-checks
 

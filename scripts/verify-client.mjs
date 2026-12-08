@@ -3364,6 +3364,43 @@ section('模拟盘（纸交易）');
     check('清空后成交流水保留', /2026-12-01/.test(allText(tree)), null);
     SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== 'dcKeep');
   }
+
+  /* 回归：取不到行情的持仓不能被渲染成「0 元 / -100%」（用户反馈有色ETF富国整行 -100%）。
+     宿主现在给这行 priceStale: true、价格按成本暂估，界面必须把它标出来。 */
+  {
+    const goodPositions = SIM_STATE.account.positions;
+    const goodStale = SIM_STATE.account.staleCount;
+    SIM_STATE.account.positions = [{
+      symbol: 'sz159168', code: '159168', market: 'SZ', name: '有色ETF富国',
+      shares: 3400, avgCost: 0.6381, price: 0.6381, marketValue: 2169.54,
+      pnl: 0, pnlPct: 0, priceStale: true,
+    }];
+    SIM_STATE.account.staleCount = 1;
+    const refBtn4 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+    if (refBtn4) { refBtn4.props.onClick({}); await settle(8); }
+    const txt = allText(tree);
+    check('暂估行给出「取不到实时行情」提示', /取不到实时行情/.test(txt), null);
+    check('提示写明暂估只数', /1 只持仓/.test(txt), null);
+    check('提示说明按成本价暂估、不代表真实盈亏', /按成本价暂估/.test(txt) && /不代表真实盈亏/.test(txt), null);
+    check('暂估行不再出现 -100.00%', !/-100\.00%/.test(txt), txt.replace(/\s+/g, ' ').slice(0, 200));
+    check('暂估行的现价带 * 标注',
+      collect(tree).some((n) => n.tag === 'span' && allText(n.kids).trim() === '0.638*'), null);
+    check('暂估行整行压暗（dst-stale）', findByClass(tree, 'dst-stale').length === 1,
+      findByClass(tree, 'dst-stale').length);
+    check('暂估行现价列带解释 title',
+      collect(tree).some((n) => n.tag === 'td' && String(n.props.title || '').includes('按成本价暂估')), null);
+
+    // 行情恢复后：提示消失、星号消失、行不再压暗
+    SIM_STATE.account.positions = goodPositions;
+    SIM_STATE.account.staleCount = goodStale || 0;
+    if (refBtn4) { collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'))
+      ?.props.onClick({}); await settle(8); }
+    const back2 = allText(tree);
+    check('行情恢复后提示消失', !/取不到实时行情/.test(back2), null);
+    check('行情恢复后不再有 * 标注', !/0\.638\*/.test(back2), null);
+    check('行情恢复后没有压暗行', findByClass(tree, 'dst-stale').length === 0,
+      findByClass(tree, 'dst-stale').length);
+  }
 }
 
 section('财报 / 除权日历');
@@ -4551,6 +4588,185 @@ section('侧边栏页渲染（visible=false 暂停，visible=true 复用面板�
   check('卸载时释放 betterSidebar 座位（seat.dispose）', sideSeatDisposed === true, sideSeatDisposed);
   check('卸载时调了 registerTab 的 disposer', sideCleanups.length >= 1, sideCleanups);
 }
+
+/* ============================================================
+ * DSH 内置右侧栏（sidebarRight + sidebarRightTabs，宿主自带）
+ * 用户卸载 dsh-better-sidebar 后，股票页必须出现在官方侧栏里。
+ * ============================================================ */
+
+section('自带右侧栏接入契约（静态）');
+{
+  check('注册走 ctx.inject 软依赖 sidebarRight / sidebarRightTabs',
+    /ctx\.inject\(\['sidebarRight', 'sidebarRightTabs'\]/.test(code), null);
+  check('自带侧栏分支包在 ctx.effect 里（可回收）',
+    /ctx\.effect\(\(\) => \{[\s\S]{0,400}?ctx\.inject\(\['sidebarRight', 'sidebarRightTabs'\]/.test(code), null);
+  check('没有以 value 形式引入 sidebar-right 宿主包',
+    !/require\(['"]@deepseek-ai\/dsh-client-ui-sidebar-right/.test(code), null);
+  check('tab 类型 id 带插件前缀 dsh-stock-bar:sidebar',
+    /NATIVE_TAB_ID = 'dsh-stock-bar:sidebar'/.test(code), null);
+  check('用 slots.register 挂 sidebar.right.pane.tab 座位',
+    /name: 'sidebar\.right\.pane\.tab'/.test(code), null);
+  check('自有 tab 有 guide 入口（空侧栏「开始」页能找到）',
+    /guide: \[/.test(code) && /order: 60/.test(code), null);
+}
+
+section('自带右侧栏 tab 注册（模拟官方服务在场）');
+const nTabs = [];
+const nGuides = [];
+const nSeats = [];
+const nLabels = [];
+const nCleanups = [];
+let nSeatDisposed = false;
+let nTypeDisposed = false;
+const nativeTabsRegistry = {
+  register(desc) {
+    nTabs.push(desc);
+    if (Array.isArray(desc.guide)) nGuides.push(...desc.guide);
+    return () => { nTypeDisposed = true; };
+  },
+};
+const nativeSidebarService = { openTab() {} };
+const nativeCtx = {
+  slots: {
+    inject(ownerKey, cb) { return cb(); },
+    register(seat, comp) {
+      const entry = { seat, comp, disposed: false };
+      nSeats.push(entry);
+      return () => { entry.disposed = true; };
+    },
+  },
+  effect(fn, label) {
+    nLabels.push(label);
+    const d = fn();
+    if (typeof d === 'function') nCleanups.push(d);
+    return d;
+  },
+  inject(deps, cb) {
+    nLabels.push('ctx.inject:' + deps.join(','));
+    const owner = {
+      // 真实 cordis owner 上同样带着 slots（ego-browser 也是直接用 owner.slots.register）
+      slots: nativeCtx.slots,
+      get(name) {
+        if (name === 'sidebarRightTabs') return nativeTabsRegistry;
+        if (name === 'sidebarRight') return nativeSidebarService;
+        return undefined;
+      },
+      effect(fn, label) {
+        nLabels.push(label);
+        const d = fn();
+        if (typeof d === 'function') nCleanups.push(d);
+        return d;
+      },
+    };
+    cb(owner);
+    return { dispose() { nSeatDisposed = true; } };
+  },
+};
+let nApplyErr = null;
+try { mod.apply(nativeCtx); } catch (e) { nApplyErr = e; }
+check('apply 在有官方侧栏的环境下不抛错', nApplyErr === null, nApplyErr && nApplyErr.stack);
+check('通过 ctx.inject 等待 sidebarRight / sidebarRightTabs',
+  nLabels.includes('ctx.inject:sidebarRight,sidebarRightTabs'), nLabels);
+check('注册了 1 个自带侧栏 tab 类型', nTabs.length === 1, nTabs.length);
+const nDef = nTabs[0] || {};
+check('tab id = dsh-stock-bar:sidebar', nDef.id === 'dsh-stock-bar:sidebar', nDef.id);
+check('tab kind = dsh-stock-bar:portfolio', nDef.kind === 'dsh-stock-bar:portfolio', nDef.kind);
+check('tab 标题是中文「股票」', typeof nDef.title === 'function' && nDef.title() === '股票', nDef.title && nDef.title());
+check('tab 常驻挂载（keepMounted，切走不重拉数据）', nDef.keepMounted === true, nDef.keepMounted);
+check('guide 有 1 个入口', nGuides.length === 1, nGuides.length);
+const nGuide = nGuides[0] || {};
+check('guide 入口 id 带插件前缀', nGuide.id === 'dsh-stock-bar:stock', nGuide.id);
+check('guide 入口有 order 与中文标题',
+  typeof nGuide.order === 'number' && typeof nGuide.title === 'function' && nGuide.title() === '股票',
+  { order: nGuide.order, title: nGuide.title && nGuide.title() });
+check('guide 入口有描述（侧栏菜单能看懂）',
+  typeof nGuide.description === 'function' && nGuide.description().length > 6,
+  nGuide.description && nGuide.description());
+check('guide 图标按宿主签名 ({size, className}) 调用', (() => {
+  if (typeof nGuide.icon !== 'function') return false;
+  try {
+    const el = nGuide.icon({ size: 22, className: 'custom-cls' });
+    return !!el && el.type === 'svg' && Number(el.props.width) === 22
+      && el.props.className === 'custom-cls';
+  } catch { return false; }
+})(), null);
+check('注册了 1 个 sidebar.right.pane.tab 座位',
+  nSeats.filter((s) => s.seat && s.seat.name === 'sidebar.right.pane.tab').length === 1,
+  nSeats.map((s) => s.seat && s.seat.name));
+const nPaneSeat = nSeats.find((s) => s.seat && s.seat.name === 'sidebar.right.pane.tab') || {};
+check('座位 key 与 tab id 对齐',
+  nPaneSeat.seat && nPaneSeat.seat.key === 'dsh-stock-bar:sidebar', nPaneSeat.seat);
+check('座位组件是函数', typeof nPaneSeat.comp === 'function', null);
+
+// 座位组件：宿主给了 useTabInfo 就按 tab.visible 决定是否真渲染；没给也不能崩
+const PaneComp = nPaneSeat.comp;
+if (PaneComp) {
+  async function settleNode2(node, key, maxPass) {
+    let t = null;
+    for (let i = 0; i < maxPass; i++) {
+      dirty = false;
+      pendingEffects = [];
+      t = render(node, key);
+      const effs = pendingEffects.slice();
+      for (const e of effs) {
+        const c = e.fn();
+        if (typeof c === 'function') { e.setCleanup(c); allCleanups.push(c); }
+      }
+      await flush(4);
+      if (!dirty && effs.length === 0) break;
+    }
+    return t;
+  }
+  const hiddenReqs = fetchLog.length;
+  tree = await settleNode2({ __el: true, type: PaneComp,
+    props: { useTabInfo: () => ({ tab: { visible: false } }) } }, 'nativeHidden', 6);
+  check('tab 不可见时不拉 /state',
+    fetchLog.slice(hiddenReqs).filter((u) => u.includes('/api/stock-bar/state')).length === 0, null);
+  check('tab 不可见时仍渲染整页容器（不崩）',
+    findByClass(tree, 'dst-side').length === 1, findByClass(tree, 'dst-side').length);
+
+  const shownReqs = fetchLog.length;
+  tree = await settleNode2({ __el: true, type: PaneComp,
+    props: { useTabInfo: () => ({ tab: { visible: true } }) } }, 'nativeShown', 20);
+  check('tab 可见时拉 /state',
+    fetchLog.slice(shownReqs).some((u) => u.includes('/api/stock-bar/state')), null);
+  check('tab 可见时复用整套面板（标签栏 + 表格）',
+    findByClass(tree, 'dst-tab').length >= 5
+      && collect(tree).filter((n) => n.tag === 'tr').length >= 2, null);
+
+  let bareErr2 = null;
+  try {
+    tree = await settleNode2({ __el: true, type: PaneComp, props: {} }, 'nativeBare', 12);
+  } catch (e) { bareErr2 = e; }
+  check('老宿主没给 useTabInfo 时按常驻渲染不抛错',
+    bareErr2 === null && findByClass(tree, 'dst-side').length === 1, bareErr2 && bareErr2.message);
+}
+
+// 没有官方侧栏服务的宿主：apply 不抛错、不多注册
+{
+  const bareNativeErr = [];
+  try {
+    mod.apply({
+      slots: { inject(k, cb) { return cb(); }, register() { return () => {}; } },
+      effect(fn) { return fn(); },
+      inject(deps, cb) {
+        cb({ get() { return undefined; }, effect(fn) { return fn(); } });
+        return { dispose() {} };
+      },
+    });
+  } catch (e) { bareNativeErr.push(e); }
+  check('宿主没有 sidebarRightTabs 时 apply 不抛错（顶栏照旧）',
+    bareNativeErr.length === 0, bareNativeErr[0] && bareNativeErr[0].message);
+  check('宿主没有侧栏服务时不会多注册 tab', nTabs.length === 1, nTabs.length);
+}
+
+// 卸载：类型 / 座位 / fiber 都要释放
+for (const c of nCleanups.slice().reverse()) {
+  try { c(); } catch { /* 清理失败不影响判定 */ }
+}
+check('卸载时释放自带侧栏 fiber（seat.dispose）', nSeatDisposed === true, nSeatDisposed);
+check('卸载时调了 tabs.register 的 disposer', nTypeDisposed === true, nTypeDisposed);
+check('卸载时调了页座位的 disposer', nPaneSeat.disposed === true, nPaneSeat.disposed);
 
 /* ============================================================
  * 收尾
