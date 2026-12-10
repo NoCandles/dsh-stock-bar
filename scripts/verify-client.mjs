@@ -449,10 +449,12 @@ const QUANT_STATE = {
   scored: [
     { symbol: 'sh518880', name: '黄金ETF', rank: 1, score: 71.67, close: 7.701,
       factors: { trend: 1.17, maAlign: 2, mom5: 2.31, vol: 1.4, lowVola: 97.93 },
+      /* 宿主给的是原始浮点，不是四舍五入过的数：97.86519036515 这种长度必须能在
+         66px 的数值列里显示成「98分」，而不是把整行撑出卡片 */
       parts: {
-        trend: { rank: 1, weight: 20, contrib: 20, value: 1.17 },
-        lowVola: { rank: 0.98, weight: 15, contrib: 14.7, value: 97.93 },
-        mom5: { rank: 0.86, weight: 15, contrib: 12.9, value: 2.31 },
+        trend: { rank: 1, weight: 20, contrib: 20, value: 1.20847916525 },
+        lowVola: { rank: 0.98, weight: 15, contrib: 14.7, value: 97.86519036515 },
+        mom5: { rank: 0.86, weight: 15, contrib: 12.9, value: 2.59067357512 },
       },
       explain: '评分 71.67（第 1 名；趋势 1.17%、低波动 97.93分、5日涨幅 2.31%）' },
     { symbol: 'sh562500', name: '机器人ETF银华', rank: 2, score: 65, close: 0.926,
@@ -3734,7 +3736,18 @@ section('四层量化面板');
   check('点排名行展开因子明细', findByClass(tree, 'dst-qbar').length === 3, findByClass(tree, 'dst-qbar').length);
   const bars = findByClass(tree, 'dst-qbar');
   check('因子条按贡献度降序（趋势 20 最大）', /趋势/.test(allText(bars[0].kids)), allText(bars[0].kids));
-  check('因子条写出带单位的值（1.17%）', /1\.17%/.test(allText(bars[0].kids)), allText(bars[0].kids));
+  check('因子条写出带单位的值（1.21%）', /1\.21%/.test(allText(bars[0].kids)), allText(bars[0].kids));
+  check('因子值不留原始浮点尾巴（97.86519036515 要显示成 98分）', (() => {
+    const txt = findByClass(tree, 'dst-qbar').map((n) => allText(n.kids));
+    const bad = txt.filter((s) => /\d\.\d{4,}/.test(s));
+    return bad.length === 0;
+  })(), findByClass(tree, 'dst-qbar').map((n) => allText(n.kids)));
+  check('因子值列不换行、超长省略（CSS 兜底）', (() => {
+    const css = styleTags[0] ? styleTags[0].textContent : '';
+    const m = /\.dst-qbar-v\{([^}]*)\}/.exec(css.replace(/\n\s*/g, ''));
+    const body = m ? m[1] : '';
+    return /white-space:nowrap/.test(body) && /overflow:hidden/.test(body);
+  })(), null);
   check('因子条宽度按 rank 百分比', (() => {
     // style 是对象（{width:'100%'}），不是字符串 —— 直接读 props.style.width
     const fill = collect(bars[0].kids).find((n) => n.tag === 'span'
