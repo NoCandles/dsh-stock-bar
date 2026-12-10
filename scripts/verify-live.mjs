@@ -16,7 +16,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+import { marketStatus } from '../lib/index.js';
+
+import { fileURLToPath } from 'node:url';
+
+// 不能再用 new URL().pathname：它是百分号编码的，中文目录（桌面\dsh股票插件）
+// 会拼出 %E8%82%A1... 这样的路径，fs 直接 ENOENT。fileURLToPath 才还原成真路径。
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const storePath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dst-live-')), 'portfolio.json');
 
 const PASS = [];
@@ -41,6 +47,20 @@ function check(label, ok, detail) {
 /** 跳过一段断言（不记失败）：上游行情源掐连接这类与插件无关的情况 */
 function note(msg) {
   console.log(`  --   ${msg}`);
+}
+
+/**
+ * 分时点数下界：整场 240 点（9:30–11:30 + 13:00–15:00），但盘中只走到当前那一分钟。
+ * 把 240 写死会在盘中必然失败（2026-12-10 10:55 实测 85 点 = 开盘 85 分钟的正确数据）。
+ */
+function expectedTrendPoints(now = new Date()) {
+  const st = marketStatus(now);
+  const m = /^(\d{2}):(\d{2})$/.exec(String(st.shanghai || ''));
+  const cur = m ? Number(m[1]) * 60 + Number(m[2]) : 0;
+  if (st.session === 'morning') return Math.max(1, Math.min(120, cur - 570 + 1));
+  if (st.session === 'lunch') return 120;
+  if (st.session === 'afternoon') return Math.min(240, 120 + Math.max(1, cur - 780 + 1));
+  return 240;
 }
 
 /** 上游挂了长什么样：插件把它包成了 200 + { ok:false, error:"fetch failed" } */
@@ -169,6 +189,10 @@ const post = (p, b) => call(p, { method: 'POST', body: b });
 
 section('路由注册');
 {
+  // 路由数不再写死：从 lib/index.js 里数一遍 route('/', ...) 的调用数，
+  // 新增路由时这里自动跟上（写死 26 从 1.13.0 起就已经过期了）。
+  const indexSrc = fs.readFileSync(path.join(HERE, '..', 'lib', 'index.js'), 'utf8');
+  const declared = (indexSrc.match(/\broute\(\s*'\//g) || []).length;
   const expected = [
     '/api/stock-bar/state', '/api/stock-bar/kline', '/api/stock-bar/search',
     '/api/stock-bar/health', '/api/stock-bar/trends', '/api/stock-bar/orderbook',
@@ -180,12 +204,14 @@ section('路由注册');
     '/api/stock-bar/ai/history', '/api/stock-bar/ai/history/get',
     '/api/stock-bar/ai/history/remove', '/api/stock-bar/ai/history/clear',
     '/api/stock-bar/ai/chat', '/api/stock-bar/ai/verdict', '/api/stock-bar/ai/plan',
+    '/api/stock-bar/quant/state', '/api/stock-bar/quant/backtest',
+    '/api/stock-bar/calendar',
   ];
-  check('全部 26 条路由都在', routes.size === 26, routes.size);
+  check(`全部 ${declared} 条路由都在`, routes.size === declared, { mounted: routes.size, declared });
   for (const p of expected) {
     check(`注册了 ${p.replace('/api/stock-bar', '')}`, routes.has(p));
   }
-  check('全部走 ctx.effect 注册（可随插件卸载）', disposers.length === 27, disposers.length);
+  check('全部走 ctx.effect 注册（可随插件卸载）', disposers.length === declared + 1, { disposers: disposers.length, declared });
   let unknown = null;
   try { unknown = await call('/api/stock-bar/nope'); } catch (e) { unknown = { status: 0, error: e.message }; }
   check('未知路径返回 404', unknown.status === 404, unknown.status);
@@ -285,7 +311,9 @@ section('GET /trends（新增：分时）');
   } else {
     check('ok:true', t.ok === true, t.error);
     check('带 prevClose（分时图的中轴）', t.prevClose > 0, t.prevClose);
-    check('带 points', Array.isArray(t.points) && t.points.length > 200, t.points && t.points.length);
+    const expPts = expectedTrendPoints();
+    check(`带 points（应约 ${expPts} 点）`, Array.isArray(t.points) && Math.abs(t.points.length - expPts) <= 3,
+      { got: t.points && t.points.length, expect: expPts });
     const p = (t.points || [])[0];
     check('每个点有 time/price/high/low/volume/avg', !!(p && p.time && p.price != null && p.high != null && p.low != null && p.volume != null && p.avg != null), p);
     check('points 价格区间合理（不跟 prevClose 差 10 倍以上）',
@@ -405,7 +433,11 @@ section('POST /trades/apply（按流水反推持仓）');
   check('改动了持仓', typeof r.json.changed === 'number' && r.json.changed >= 1, r.json.changed);
   const item = (r.json.state.items || []).find((x) => x.symbol === 'sh600519');
   check('持仓被写成流水的 60 股', item && item.shares === 60, item && item.shares);
-  check('成本价被写成流水均价 1500.05', item && Math.abs(item.cost - 1500.05) < 0.001, item && item.cost);
+  // 两种口径别混：流水 realizable 的 avgCost 是「费计入成本的加权均价」= 1500.05；
+  // 但 applyDerivedPositions 写回持仓用的是「摊薄成本」——卖出盈亏已摊到剩余股，
+  // (1500.05×100 − 1700×40) ÷ 60 = 1366.75（README「卖出盈亏摊到剩余股，券商同款口径」）。
+  check('成本价被写成摊薄成本 1366.75（不是流水均价 1500.05）',
+    item && Math.abs(item.cost - 1366.75) < 0.01, item && item.cost);
   check('自动补建了持仓条目', !!item);
 }
 
@@ -540,6 +572,91 @@ section('POST /ai/analyze（新增：NDJSON 流式分析）');
   const bad = await post('/api/stock-bar/ai/analyze', { provider: 'deep', model: 'x' });
   check('缺标的时不进流', bad.json && bad.json.ok === false, bad.json);
   check('缺标的时给出可读原因', /标的|symbol|代码/.test(String(bad.json && bad.json.error)), bad.json && bad.json.error);
+}
+
+section('GET /quant/state + POST /quant/backtest（量化四层）');
+{
+  /* 这两个接口只有走真 HTTP 才能验到的部分：
+     - /quant/backtest 读 body 走的是 readBody() 的 `for await (const chunk of req)`；
+     - /quant/state 要把 quantPlan() 的整个对象（几万字符）序列化出去；
+     - 候选池是「设置里的 universe，空则自选+持仓」，所以先塞一只 ETF 进去，
+       否则空组合下两个接口必然回 ok:false，等于什么都没验到。 */
+  const seeded = await post('/api/stock-bar/items/save', { input: '515050' });
+  check('先塞一只 ETF 进候选池', seeded.json && seeded.json.ok === true, seeded.json && seeded.json.error);
+
+  const qs = await call('/api/stock-bar/quant/state');
+  check('/quant/state -> 200', qs.status === 200, qs.status);
+  check('/quant/state 是结构化返回', qs.json && typeof qs.json === 'object', typeof qs.json);
+  check('/quant/state 带 simQuant 参数快照（面板输入框靠它回填）',
+    !!(qs.json && qs.json.simQuant), qs.json && Object.keys(qs.json).slice(0, 8));
+  check('token 为空时 simQuant 也必须是对象，不能是 null', qs.json && typeof qs.json.simQuant === 'object',
+    qs.json && qs.json.simQuant);
+  check('simQuant 带四层关键参数（topK/minScore/stopLossPct/maxDrawdownPct）',
+    !!(qs.json && qs.json.simQuant && 'topK' in qs.json.simQuant && 'minScore' in qs.json.simQuant
+      && 'stopLossPct' in qs.json.simQuant && 'maxDrawdownPct' in qs.json.simQuant),
+    qs.json && qs.json.simQuant);
+  check('/quant/state 带 defaults（面板的「恢复默认」靠它）',
+    !!(qs.json && qs.json.defaults && typeof qs.json.defaults.topK === 'number'),
+    qs.json && qs.json.defaults);
+  /* 取数失败时 ok:false + error，不能 500 */
+  check('取数失败时也是 200 + ok:false 或 ok:true', qs.status === 200 && typeof qs.json.ok === 'boolean',
+    { status: qs.status, ok: qs.json && qs.json.ok });
+  if (qs.json && qs.json.ok === false) {
+    check('失败时给出可读原因（候选池/日 K）', /候选池|日 K|K 线/.test(String(qs.json.error)), qs.json.error);
+  } else if (qs.json && qs.json.ok) {
+    check('成功时带打分列表 scored', Array.isArray(qs.json.scored), typeof qs.json.scored);
+    check('成功时带风控体检 risk', !!(qs.json.risk && typeof qs.json.risk.totalAssets === 'number'),
+      qs.json.risk);
+    check('成功时带候选池统计 universe', !!(qs.json.universe && typeof qs.json.universe.total === 'number'),
+      qs.json.universe);
+    /* scores 必须按名次升序：客户端直接 slice(0,8) 展示，乱序就显示错人 */
+    const rs = qs.json.scored.map((x) => x.rank);
+    check('scored 按 rank 升序', rs.every((v, i) => i === 0 || v >= rs[i - 1]), rs);
+    check('scored 的 rank 从 1 开始连续', rs.length === 0 || rs[0] === 1, rs[0]);
+  }
+
+  /* 回测：GET 必须被拒（要 POST），POST 走真 body 解析 */
+  const getBt = await call('/api/stock-bar/quant/backtest');
+  check('GET /quant/backtest 被拒且不 5xx', getBt.status === 200 && getBt.json && getBt.json.ok === false,
+    { status: getBt.status, json: getBt.json });
+  check('拒绝原因写明要用 POST', /POST/i.test(String(getBt.json && getBt.json.error)),
+    getBt.json && getBt.json.error);
+
+  /* 传一份非法 cfg：normalizeCfg 要把它夹回合法区间，而不是抛错或返回 500 */
+  const bt = await post('/api/stock-bar/quant/backtest', {
+    cfg: { topK: 999, minScore: -50, maxInvestPct: 5000, stopLossPct: 999, weights: { trend: 999 } },
+    execAt: 'close',
+  });
+  check('POST /quant/backtest -> 200（真 body 解析没崩）', bt.status === 200, bt.status);
+  check('回测返回结构化对象', bt.json && typeof bt.json === 'object', typeof bt.json);
+  check('回测不返回 5xx / HTML 错误页', !/<html|Internal Server Error/i.test(bt.text.slice(0, 200)), bt.text.slice(0, 120));
+  if (bt.json && bt.json.ok === false) {
+    check('回测失败时也给出可读原因', /候选池|日 K|K 线/.test(String(bt.json.error)), bt.json.error);
+  } else if (bt.json && bt.json.ok) {
+    check('回测带 days/from/to 区间', typeof bt.json.days === 'number' && !!bt.json.from && !!bt.json.to,
+      { days: bt.json.days, from: bt.json.from, to: bt.json.to });
+    check('回测带 metrics 指标', !!(bt.json.metrics && typeof bt.json.metrics.totalReturn === 'number'),
+      bt.json.metrics);
+    check('指标字段齐全（年化/回撤/夏普/胜率/期末权益）',
+      ['annualized', 'maxDrawdown', 'sharpe', 'winRate', 'finalEquity']
+        .every((k) => typeof bt.json.metrics[k] === 'number'),
+      Object.keys(bt.json.metrics));
+    check('回撤与波动非负', bt.json.metrics.maxDrawdown >= 0 && bt.json.metrics.volatility >= 0,
+      { dd: bt.json.metrics.maxDrawdown, vol: bt.json.metrics.volatility });
+    check('指标全部是有限数（极端参数不会算出 NaN/Infinity）',
+      Object.values(bt.json.metrics).every((v) => typeof v === 'number' && Number.isFinite(v)),
+      bt.json.metrics);
+    check('回测区间至少 30 个交易日', bt.json.days >= 30, bt.json.days);
+    check('赢+亏 = 平仓次数', bt.json.metrics.wins + bt.json.metrics.losses === bt.json.metrics.closes,
+      { w: bt.json.metrics.wins, l: bt.json.metrics.losses, c: bt.json.metrics.closes });
+    check('期末权益 = 初始资金 × (1 + 总收益%)', Math.abs(
+      bt.json.metrics.finalEquity - bt.json.metrics.initialCash * (1 + bt.json.metrics.totalReturn / 100),
+    ) < Math.max(1, bt.json.metrics.initialCash * 0.002),
+    { eq: bt.json.metrics.finalEquity, cash: bt.json.metrics.initialCash, ret: bt.json.metrics.totalReturn });
+    check('交易明细不超过 200 条（响应体不能无限涨）', !bt.json.trades || bt.json.trades.length <= 200,
+      bt.json.trades && bt.json.trades.length);
+  }
+  await post('/api/stock-bar/items/remove', { symbol: 'sh515050' });
 }
 
 section('错误路径：一律 200 + ok:false，不 4xx/5xx');

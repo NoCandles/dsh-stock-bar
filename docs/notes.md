@@ -29,6 +29,9 @@ GET  /api/stock-bar/alerts/history   预警触发历史（最新在前，?limit=
 POST /api/stock-bar/alerts/history/clear 清空触发历史
 GET  /api/stock-bar/equity           组合净值曲线（一天一行，升序，?limit=120）
 POST /api/stock-bar/equity/clear     清空净值历史
+GET  /api/stock-bar/quant/state      四层量化：参数 + 当前打分排名 + 目标权重 + 风控体检 + 今日挂单计划
+POST /api/stock-bar/quant/backtest   同一套参数在历史日 K 上回测（不动模拟盘，不落库）
+GET  /api/stock-bar/calendar         财报/除权/解禁日历（?symbol= 单只，缺省给持仓前 12 只）
 GET  /api/stock-bar/ai/models        dsh-llm 里的供应商与模型目录 + 当前选择
 POST /api/stock-bar/ai/analyze       AI 分析：取数→组装数据包→调模型，NDJSON 流式回传
 GET  /api/stock-bar/ai/history       AI 分析历史列表（摘要，不含全文）
@@ -59,20 +62,23 @@ POST /api/stock-bar/ai/chat          就某次分析/某段正文追问，NDJSON
 
 ## 开发与自检
 
-四个脚本，共 **1012 条断言**，全部不需要 DSH 在跑：
+六个脚本，共 **2088 条断言**（`verify.mjs` 按联网 507 条计；`--offline` 时全量是 1959 条），全部不需要 DSH 在跑：
 
 ```powershell
 # 1) 宿主侧：路由注册、存储、盈亏/流水/预警算法、缓存 LRU、AI 数据包与流、多周期聚合、自动设预警、追问、错误兜底（假 ctx，进程内）
-node scripts/verify.mjs            # 329 条（其中 2 条依赖东方财富实时分时源，源挂时会失败）
+node scripts/verify.mjs            # 507 条（--offline 378 条；其中分时点数按当前时段动态算，不再写死 240）
 
 # 2) 客户端：模块包装契约、槽位注册、真实渲染、canvas 绘制、成本线、涨跌停标记、AI 面板流式解析、计划卡片、追问面板、组件开关联动、卸载清理
-node scripts/verify-client.mjs     # 354 条（含侧边栏接线与渲染、AI 历史/周期选择/折叠/切标的重置/数据快照/追问/追问入口与比例/自动跟踪设置与完成通知/预警动作建议与量比）
+node scripts/verify-client.mjs     # 1038 条（含侧边栏接线与渲染、AI 历史/周期选择/折叠/切标的重置/数据快照/追问/追问入口与比例/自动跟踪设置与完成通知/预警动作建议与量比/量化四层面板：排名展开、参数单键提交、熔断态、该卖清单、回测成功与失败、加载失败重试入口）
 
 # 3) 真 HTTP 端到端：把 apply() 挂到一个真的 node:http 服务器上再打进去
-node scripts/verify-live.mjs       # 178 条（其中 1 条依赖实时分时源）
+node scripts/verify-live.mjs       # 212 条（路由数从 lib/index.js 现数，不再写死；量化两接口先塞一只 ETF 进候选池再验成功分支，含指标恒等式与交易明细上限）
 
 # 4) AI 数据包（不需要网络与模型）：指标计算、消息组装、简版/详细两种口径
-node scripts/verify-analysis.mjs   # 151 条
+node scripts/verify-analysis.mjs   # 187 条
+
+# 5) 量化内核（纯函数，不联网）：八因子横截面排名、目标权重、风控、挂单计划、回测
+node scripts/verify-quant.mjs      # 144 条
 ```
 
 再加三个探针：
@@ -204,6 +210,79 @@ node scripts/peek-pack.mjs sh600519 short
 - **点选是切换式的**：再点一次同一行会收起详情（`setSelected(cur => cur === symbol ? null : symbol)`）。
   写自检时踩过这个坑——测试里连点两次行会把它取消选中，所以断言前要用 `ensureRowSelected()`。
 
+- **价格小数位跟着标的走**：ETF/LOF 的最小价位是 0.001，一律三位；个股 0.01，两位；
+  低于 1 元的个股也补三位（和界面一致）。判定只按**代码**（沪 `5xxxxx`、深 `15/16/18xxxx`），
+  **不按价格大小**——7.681 元的 518660 也是 ETF，按「< 1 才三位」会被截成 7.68。
+  四份实现必须同步改：`lib/providers.js:318 isEtfCode(code, market)`（带市场）、
+  `lib/client.js:821 isEtfCode(code)`、`lib/client.js:785 fmtPrice(v, code)`、
+  `lib/analysis.js:26 isEtfCode / :34 fxp / :45 fxChg`（AI 数据包）。canvas 里的右轴刻度、
+  十字光标读数、成本线标签都要把 `code` 带下去，否则同一张图上小数位会打架。
+- **模拟盘的「盈亏」是合计口径**：`computeSimAccount` 在 `bySymbol` 之外再吐一份
+  `realizedBySymbol`（`symbol/code/name/realized/fees/qty/buyShares/sellShares/buyAmount/sellAmount/tradeCount`，
+  **按 realized 升序**，所以「亏最多的」天然排第一）。持仓表一行的「盈亏」= 浮动 + 这只票历史上卖出兑现的部分，
+  逐行加起来就等于总盈亏——只有一个口径，不会出现「表格和汇总对不上」。
+  老版本宿主（未重启 DSH）不返回这个字段时，客户端按成交流水用同一套移动加权成本重算一遍，
+  刷新页面就能看到，不用等宿主进程重启。
+- **持仓明细弹窗（`StockPeek`）**：点持仓行、或点「已实现亏在哪只」里的名字，弹出居中卡片
+  （`openSym` 只存**一个** symbol，一次只看一只；再点同一个就收起）。固定高度、头部与合计钉住，
+  只有成交流水在里面滚；点空白处（`.dst-peek-scrim`）或 ✕ 关闭。之所以要弹窗而不是在行下面展开：
+  560px 侧栏里 7~9 列的表格本来就要横向拖，再塞一段明细会把行高和列宽一起搞乱。
+- **表格自己的横向滚动条**：`.dst-tscroll{overflow-x:auto;max-width:100%;overscroll-behavior-x:contain}`。
+  `overscroll-behavior-x` 是为了滚到边缘时不再把父级/页面一起带着横滑。**总盈亏小节放在这个容器外面**，
+  否则滚到最右才看得到尾巴；合计/等式行也不参与 `tbody` 的 hover、不被压暗。
+- **量化与模拟盘是同一个账户口径、但不是同一条下单路径**：`/quant/state` 只返回 `orders`，
+  `runQuantTick()` 里也只在 `cfg.enabled === true` 且 `marketStatus().open` 时才动，
+  3 分钟（`QUANT_PLAN_GAP_MS`）内复用上一次结论——20 秒一次的 tick 不值得每次都全网重排。
+  真要成交走 `/sim/save` 或 AI 自动决策，所以「策略建议」和「真的成交了」永远分得开。
+- **非交易时段只出计划**：AI 自动决策在 `!st.open`（收盘后/午休）时 `planOnly=true`，
+  按冻结的收盘价成交没有意义，还多花一次模型调用；日志分开写「收盘计划轮：N 条计划（未下单）」，
+  决策记录里 `executed:false, error:'收盘后只出计划，未下单'`。
+- **规则当天卖出不许买回**：`stratExit` 记「标的 → {day, why}」，`soldToday` 按当天 `dayKey` 回填，
+  同一分钟内 `evalStratCond` 再成立也不买；AI 决策上下文里也会明说「规则今天已经卖出过（原因）」。
+  没有这道闸门时，上午止损、下午条件又成立就买回来，一天能刷好几轮手续费。
+- **现金地板 `simCashFloorPct`**（0~50，默认 10）：放在 `settings` 顶层而不是 `settings.simQuant` 里，
+  因为 AI 自动决策和量化风控**共用**这一个数；两处都按「总资产 × 地板% 」算金额，写入时夹到 0~50。
+- **`health` 的版本号从 `package.json` 读**：`PLUGIN_VERSION` 用 `createRequire(import.meta.url)` 取同目录上一层的
+  `package.json`，代码里不再写第二份常量（之前硬编码 1.0.0，自检页一直显示旧版本）。
+
+## 四层量化（lib/quant.js）
+
+面板里的「量化（排序选股）」是**纯函数内核 + 一层薄路由**：`lib/quant.js` 不碰网络、不碰
+存储，所有输入都是「已经取好的日 K 数组 + 配置」，所以 `scripts/verify-quant.mjs` 能在
+不联网、不启 DSH 的情况下跑 144 条断言。
+
+四层各管一件事，每层都能单独关掉或调参：
+
+| 层 | 函数 | 职责 | 关键参数 |
+|---|---|---|---|
+| ① 信号 | `scoreUniverse` | 八因子横截面百分位排名 → 按权重合成 0~100 总分，再排名 | `weights`、`topK`、`minScore`、`exitScore`、`holdBuffer` |
+| ② 组合 | `targetWeights` | 按分数分配目标权重，单票封顶，合计不超过总仓位上限 | `maxSinglePct`、`maxInvestPct` |
+| ③ 风控 | `riskState` / `checkBuy` / `exitSignal` | 先算「今天还能不能买、还能买多少」，再谈买什么；止损与追踪止盈逐日查 | `stopLossPct`、`trailPct`、`maxDrawdownPct`、`maxBuysPerDay`、`cashFloorPct` |
+| ④ 执行 | `planOrders` / `backtest` | 目标权重 vs 现有持仓 → 具体买卖股数（一手取整、含费用与最小调仓额）；同一套参数在历史日 K 上回测 | `rebalanceBand`、`minTradeAmount`、`minHoldDays`、`rebalanceEvery`、`feeBps`/`minFee`/`slipBps` |
+
+**为什么必须先排序再谈权重。** 八个因子量纲差好几个数量级（`trend` 是百分数、`vol` 是倍数、
+`lowVola` 是 0~100 分），直接加权没有意义。`percentileRanks` 把每个因子先转成「在候选池里排
+第几」的百分位，再做加权求和，这样加出来的分数只表示**相对强弱**，换了候选池绝对分就变——
+面板上那句「分数只表示『在候选池里相对谁强』」就是这个意思。
+
+**风控与选股是解耦的。** `riskState` 只看账户（总资产、仓位、回撤、今日已开笔数），
+`checkBuy` 再把「这一笔」拿去和风控比；`exitSignal` 单独判断「手上这只该不该走」
+（止损 / 追踪止盈 / 排名掉出保持区 / 评分跌破掉队线）。所以熔断那天不是「什么都不做」，
+而是「只卖不买」——`planOrders` 的 `cannotSell` 参数挡住当日买入的票（T+1），`mustSell`
+的票照样卖。
+
+**回测是唯一能验证「改参数有没有变好」的东西。** `backtest()` 用同一个 `planOrders` 逐日
+重放：每天先按当日已收 K 重算排名，再决定调仓日要不要换仓，成交价用次日开盘（`execAt:'open'`）
+或当日收盘（`'close'`），扣佣金、最低佣金与滑点。它**不动模拟盘、不落库**，纯粹是一次
+体检——所以面板上把它放在④，紧挨着参数输入框，改完立刻能看结果。
+
+- 量化与模拟盘共用同一个账户口径（`computeSimAccount`），但**量化从不下单到模拟盘**：
+  `/quant/state` 只返回 `orders` 计划，真正成交仍走 `/sim/save` 或 AI 自动决策。
+  这样「策略建议」和「真的成交了」永远分得开。
+- `lastRun` 不是策略参数而是执行层节流依据（上次调仓日 `YYYYMMDD`），`normalizeCfg` 必须
+  原样带回，丢了就会每次 tick 都当成调仓日。`cashFloorPct` 同理——它和设置页共用同一份
+  口径，两处读写的是同一个数。
+
 ## 已知限制
 
 - 它是 DSH **窗口内**的状态栏，不是操作系统级的悬浮窗。页面级客户端插件没有创建
@@ -212,7 +291,15 @@ node scripts/peek-pack.mjs sh600519 short
 - AI 分析用的是 DSH 里已挂的模型（走 `dsh-llm`），所以：① DSH 没配任何模型时这个标签页会
   直接告诉你读不到模型目录；② 消耗的是你自己的模型额度；③ 结论来自模型，**同样不构成投资建议**，
   数字请以行情为准自己核对。
-- 插件不做交易，只做展示与记账。
+- 插件不做交易，只做展示与记账。**模拟盘、规则自动交易、AI 自动决策、量化都只动本地那份虚拟账本**，
+  下单接口一个都没接；量化连虚拟账本都不动，只出计划。
+- **回测是「事后诸葛亮」**：它只重放候选池里**今天还在的**那批标的（有生存者偏差，退市/换出池的标的不在里面），
+  成交价用次日开盘或当日收盘、按配置扣佣金与滑点，**没有模拟涨跌停买不进/卖不出、也没有盘中流动性**。
+  它回答的是「这套参数在这批标的上有没有变好」，不是「明天一定赚钱」。
+- **量化默认关**：开关叫 `enabled`，默认 `false`；勾上之后也只在交易时段、且到了调仓日才动手。
+  因子是纯价格/成交量因子（没有基本面、没有行业中性化），横截面排名只在**你自己的候选池**里有意义，
+  换一批标的分数就变——面板上也这么写。
+
 
 ## 收录到插件市场
 

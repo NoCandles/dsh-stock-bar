@@ -200,6 +200,7 @@ const ROUTE_LIST = [
   '/alerts/save', '/alerts/remove', '/alerts/ack', '/alerts/history', '/alerts/history/clear',
   '/equity', '/equity/clear',
   '/sim/state', '/sim/save', '/sim/remove', '/sim/clear', '/sim/decisions/clear', '/sim/auto',
+  '/quant/state', '/quant/backtest',
   '/calendar',
   '/ai/models', '/ai/analyze', '/ai/portfolio',
   '/ai/history', '/ai/history/get', '/ai/history/remove', '/ai/history/clear', '/ai/chat', '/ai/verdict', '/ai/plan',
@@ -228,6 +229,22 @@ check('shanghai 形如 HH:MM', /^\d{2}:\d{2}$/.test(ms.shanghai), ms.shanghai);
   check('周六 = 周末休市', at('2026-10-17T10:00:00+08:00').label === '周末休市');
 }
 
+/**
+ * 分时点数下界：一个交易日整场是 240 点（9:30–11:30 + 13:00–15:00），
+ * 但盘中只走到当前那一分钟。把 240 写死会在盘中必然失败
+ * （2026-12-10 10:55 实测 85 点，正是"开盘 85 分钟"的正确数据，不是缺陷）。
+ * 这里按当前时段算出"本该有多少点"，容差 3 分钟（上游偶尔慢一拍）。
+ */
+function expectedTrendPoints(now = new Date()) {
+  const st = marketStatus(now);
+  const m = /^(\d{2}):(\d{2})$/.exec(String(st.shanghai || ''));
+  const cur = m ? Number(m[1]) * 60 + Number(m[2]) : 0;
+  if (st.session === 'morning') return Math.max(1, Math.min(120, cur - 570 + 1));
+  if (st.session === 'lunch') return 120;
+  if (st.session === 'afternoon') return Math.min(240, 120 + Math.max(1, cur - 780 + 1));
+  return 240; // 已收盘 / 周末：最近一场是完整的 240 点
+}
+
 section('GET /health');
 {
   const r = await call(ctx, '/health');
@@ -244,7 +261,8 @@ section('GET /health');
     check('行情源可用', r.json.quoteOk === true, r.json.quoteErr || r.json.sample);
     check('K线源可用', r.json.klineOk === true);
     check('分时源可用', r.json.trendOk === true, r.json.trendPoints);
-    check('分时返回 240+ 点（一个交易日）', r.json.trendPoints >= 240, r.json.trendPoints);
+    const expPtsH = expectedTrendPoints();
+    check(`health 分时探针点数贴合时段（应 ${expPtsH} 点）`, Math.abs(r.json.trendPoints - expPtsH) <= 3, { got: r.json.trendPoints, expect: expPtsH, session: ms.session });
     check('盘口源可用（探测标的为指数时应为 false 但不报错）', typeof r.json.bookOk === 'boolean', r.json.bookLevels);
     check('盘口探针选的不是指数', !/^sh000001$/.test(r.json.bookSymbol) || r.json.bookOk === false, r.json.bookSymbol);
     check('行情带 provider 标记', !!r.json.sample && !!r.json.sample.provider, r.json.sample);
@@ -564,7 +582,8 @@ if (!OFFLINE) {
   const tPts = Array.isArray(t.json.points) ? t.json.points : [];
   check('分时返回 points 数组', tPts.length > 0, tPts.length);
   if (tPts.length) {
-    check('单日分时 240~245 点', tPts.length >= 240 && tPts.length <= 245, tPts.length);
+    const expPts = expectedTrendPoints();
+    check(`分时点数贴合当前时段（应 ${expPts} 点）`, Math.abs(tPts.length - expPts) <= 3, { got: tPts.length, expect: expPts, session: ms.session });
     const pts = tPts;
     check('分时点带 time/price/avg', pts.every((p) => p.time && typeof p.price === 'number'), pts[0]);
     check('分时时间为 HH:MM 升序', pts.every((p, i) => i === 0 || p.time >= pts[i - 1].time), `${pts[0].time}..${pts[pts.length - 1].time}`);

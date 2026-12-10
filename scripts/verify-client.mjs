@@ -374,6 +374,10 @@ const itemSaveLog = [];
 const simLog = [];
 /** AI 自动交易请求体（按到达顺序记录），供 /sim/auto 断言用 */
 const autoLog = [];
+/** 回测请求体（按到达顺序记录），供 /quant/backtest 断言「参数确实传下去了」 */
+const QUANT_BT_LOG = [];
+/** 回测故障注入：true 时 /quant/backtest 回 ok:false（测面板的错误展示与不崩） */
+let QUANT_BT_FAIL = false;
 /** 模拟盘可变状态：fakeFetch 里的 /sim/* 分支直接改它 */
 const SIM_STATE = {
   simCash: 100000,
@@ -381,6 +385,7 @@ const SIM_STATE = {
   simAutoEvery: 0,
   simAutoTime: '15:05',
   simAutoTimes: '15:05',
+  simCashFloorPct: 10,
   simStrategy: {
     enabled: false,
     rules: [{
@@ -402,6 +407,16 @@ const SIM_STATE = {
   account: {
     cash: 96090, marketValue: 4020, totalAssets: 100110,
     totalPnl: 110, totalPnlPct: 0.11, realized: 113, fees: 10, tradeCount: 2,
+    /* 已实现拆到标的（宿主 store.computeSimAccount 新增字段）：一笔亏、一笔赚，
+       其中机器人ETF银华 qty=0 已清仓——它不在持仓表里，只能靠这张表看见。 */
+    realizedBySymbol: [
+      { symbol: 'sh515050', code: '515050', name: '通信ETF华夏', realized: -47,
+        fees: 5, qty: 6000, buyShares: 10000, sellShares: 4000, buyAmount: 6705, sellAmount: 2800,
+        tradeCount: 2 },
+      { symbol: 'sh562360', code: '562360', name: '机器人ETF银华', realized: 160,
+        fees: 5, qty: 0, buyShares: 3000, sellShares: 3000, buyAmount: 3360, sellAmount: 3520,
+        tradeCount: 2 },
+    ],
     positions: [{
       symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏',
       shares: 6000, avgCost: 0.6705, price: 0.67, marketValue: 4020,
@@ -416,6 +431,60 @@ const SIM_STATE = {
   ],
   quotes: { sh515050: { price: 0.67, name: '通信ETF华夏', changePct: 0.3 } },
 };
+/** 量化面板打桩：/quant/state 的返回形状对齐 lib/index.js 的 quantPlan() 返回值 */
+const QUANT_CFG = {
+  enabled: false,
+  weights: { trend: 20, maAlign: 10, mom5: 15, mom20: 10, vol: 10, pullback: 10, rsiFit: 10, lowVola: 15 },
+  topK: 3, minScore: 55, exitScore: 40, holdBuffer: 2,
+  maxSinglePct: 25, maxInvestPct: 80, maxBuysPerDay: 3, rebalanceEvery: 5,
+  stopLossPct: -8, trailPct: 10, maxDrawdownPct: 12,
+  rebalanceBand: 5, minTradeAmount: 2000, minHoldDays: 3,
+  universe: [], feeBps: 2.5, minFee: 5, slipBps: 5, cashFloorPct: 10, lastRun: '',
+};
+const QUANT_STATE = {
+  ok: true,
+  cfg: QUANT_CFG,
+  simQuant: QUANT_CFG,
+  universe: { total: 6, used: 6, missing: [] },
+  scored: [
+    { symbol: 'sh518880', name: '黄金ETF', rank: 1, score: 71.67, close: 7.701,
+      factors: { trend: 1.17, maAlign: 2, mom5: 2.31, vol: 1.4, lowVola: 97.93 },
+      parts: {
+        trend: { rank: 1, weight: 20, contrib: 20, value: 1.17 },
+        lowVola: { rank: 0.98, weight: 15, contrib: 14.7, value: 97.93 },
+        mom5: { rank: 0.86, weight: 15, contrib: 12.9, value: 2.31 },
+      },
+      explain: '评分 71.67（第 1 名；趋势 1.17%、低波动 97.93分、5日涨幅 2.31%）' },
+    { symbol: 'sh562500', name: '机器人ETF银华', rank: 2, score: 65, close: 0.926,
+      factors: { trend: 0.4 }, parts: { trend: { rank: 0.7, weight: 20, contrib: 14, value: 0.4 } },
+      explain: '评分 65（第 2 名；趋势 0.40%）' },
+    { symbol: 'sh515050', name: '通信ETF华夏', rank: 4, score: 52.5, close: 0.634,
+      factors: { trend: -0.2 }, parts: { trend: { rank: 0.3, weight: 20, contrib: 6, value: -0.2 } },
+      explain: '评分 52.5（第 4 名；趋势 -0.20%）' },
+  ],
+  targets: { sh518880: 0.247, sh562500: 0.154 },
+  risk: {
+    totalAssets: 49312.28, cash: 18805.72, investedPct: 41.9, drawdownPct: 0,
+    halted: false, reasons: [], investable: 18805.72, floor: 4931.23,
+  },
+  exits: [],
+  orders: [],
+  factors: {
+    trend: { label: '趋势', unit: '%', hint: 'MA5/MA20' },
+    lowVola: { label: '低波动', unit: '分', hint: '100 − ATR20%' },
+    mom5: { label: '5日涨幅', unit: '%', hint: '近 5 日涨幅' },
+  },
+};
+/** /quant/backtest 打桩：指标字段与 lib/quant.js 的 backtest().metrics 对齐 */
+const QUANT_BT = {
+  ok: true, days: 374, from: '2025-04-21', to: '2026-12-10',
+  metrics: {
+    totalReturn: 17.0, annualized: 11.21, maxDrawdown: 14.92, sharpe: 0.83,
+    volatility: 13.9, winRate: 53.6, wins: 15, losses: 13, closes: 28,
+    trades: 161, finalEquity: 58398.64,
+  },
+};
+
 /** /calendar 打桩：组合视野与单标的两种返回 */
 const CAL_PORTFOLIO = {
   ok: true, days: 90,
@@ -570,7 +639,7 @@ function fakeFetch(url, init = {}) {
       STATE.settings = { ...STATE.settings, ...patch };
       // 真宿主里 /settings/save 与 /sim/state 读同一份 store：设置里模拟盘相关键
       // 保存后 /sim/state 必须能读到，否则回归不了「输入框改完弹回旧值」的 bug。
-      for (const k of ['simAuto', 'simAutoEvery', 'simAutoTimes', 'simStrategy']) {
+      for (const k of ['simAuto', 'simAutoEvery', 'simAutoTimes', 'simCashFloorPct', 'simStrategy']) {
         if (patch[k] !== undefined) SIM_STATE[k] = patch[k];
       }
       body = { ok: true, settings: STATE.settings };
@@ -581,6 +650,7 @@ function fakeFetch(url, init = {}) {
     body = { ok: true, simCash: SIM_STATE.simCash, account: SIM_STATE.account,
       simAuto: SIM_STATE.simAuto, simAutoEvery: SIM_STATE.simAutoEvery,
       simAutoTimes: SIM_STATE.simAutoTimes,
+      simCashFloorPct: SIM_STATE.simCashFloorPct,
       simStrategy: SIM_STATE.simStrategy,
       decisions: SIM_STATE.decisions,
       trades: SIM_STATE.trades.slice(0, 300), quotes: SIM_STATE.quotes };
@@ -615,6 +685,22 @@ function fakeFetch(url, init = {}) {
   else if (u.includes('/sim/clear')) {
     SIM_STATE.trades = [];
     body = { ok: true, cleared: true };
+  }
+  else if (u.includes('/quant/backtest')) {
+    let patch = {};
+    try { patch = JSON.parse(init.body || '{}'); } catch { /* 空补丁 */ }
+    QUANT_BT_LOG.push(patch);
+    body = QUANT_BT_FAIL
+      ? { ok: false, error: '候选池里没有足够的日 K 数据（每只至少 26 根）' }
+      : QUANT_BT;
+  }
+  else if (u.includes('/quant/state')) {
+    // 必须排在 '/state' 前面：'/quant/state' 里也含 '/state'。
+    // 面板读 data.scored / data.risk / data.simQuant，形状对齐 quantPlan()。
+    // simQuant 必须跟着 STATE.settings.simQuant 走：真宿主里 /quant/state 读的就是这份设置，
+    // 写死一份会让「改参数 → 重拉 → 输入框弹回旧值」这条链路测不出来。
+    const simQuant = { ...QUANT_CFG, ...(STATE.settings.simQuant || {}) };
+    body = { ...QUANT_STATE, cfg: simQuant, simQuant, runNow: u.includes('run=1') };
   }
   else if (u.includes('/calendar')) {
     body = u.includes('symbol=') ? CAL_SYMBOL : CAL_PORTFOLIO;
@@ -2132,8 +2218,9 @@ section('分时图（默认图型）');
         normalTexts.filter((t) => /跌停/.test(t)));
       check('分时图不再引用 limitBandOf 画线（只用于封顶）',
         !source.includes('`涨停 ${fmtPrice(band.up)}`'), null);
-      check('K 线图不再接收 code/name/symbol（参考线撤掉后不用算涨跌停价）',
-        source.includes('function KLineChart({ candles, height = 300, title, onNeedMore, cost = null, shares = 0, sub = \'none\' })'),
+      check('K 线图接收 code 只为定小数位（不再算涨跌停价）',
+        source.includes("sub = 'none', code = '' })")
+          && !source.includes('`涨停 ${fmtPrice(band.up)}`'),
         null);
     }
 
@@ -2200,6 +2287,40 @@ section('分时图（默认图型）');
       check('最左边是 9:30', /09:30/.test(allText(tree)), allText(tree).slice(0, 160));
       await hoverFull(663);
       check('最右边是 15:00', /15:00/.test(allText(tree)), allText(tree).slice(0, 160));
+
+      // ---- 悬停要能看见「成交量多少手」 ----
+      // 用户诉求：分时图的量柱只有高度没有数字，鼠标放上去要能读出来。
+      // 两处都要有：左上角读数条里一个「量 xxx手」，画布上柱顶一个灰底小标签。
+      {
+        const at = Math.round(8 + 654 * 0.35);
+        const beforeVol = textCalls.length;
+        await hoverFull(at);
+        const drawTexts = textCalls.slice(beforeVol).map(String);
+        // 只在分时图头部的读数条里找，别被五档盘口的「买量 1.28万手」误命中
+        const headText = () => findByClass(tree, 'dst-kline-head')
+          .map((n) => allText(n.kids)).join(' ').replace(/\s+/g, ' ');
+        check('分时悬停时读数条里带成交量（量 …手）', /量\s*[\d,.]+(?:万手|亿手|手)/.test(headText()),
+          headText().slice(0, 200));
+        // 画布上的标签：柱顶那个灰底小方块里的数字
+        check('分时悬停时画布上画出成交量数值标签',
+          drawTexts.some((t) => /^[\d,.]+(?:万手|亿手|手)$/.test(String(t).trim())),
+          drawTexts.slice(-12));
+        // 数值要和该分钟真实的量对得上（夹具 volume = 1200 + (i%37)*11）
+        const shownVol = drawTexts.map((t) => String(t).trim())
+          .filter((t) => /^[\d,.]+手$/.test(t))
+          .map((t) => Number(t.replace(/[,手]/g, '')))
+          .filter((n) => Number.isFinite(n));
+        check('成交量标签的数值落在夹具量级内（数百~数千手）',
+          shownVol.length > 0 && shownVol.some((n) => n >= 100 && n <= 100000), shownVol.slice(-6));
+        // 移开鼠标后读数要收回去（不悬停时只显示昨收/今日，不占一行「量」）
+        if (typeof fullNode.props.onMouseLeave === 'function') {
+          fullNode.props.onMouseLeave({ type: 'mouseleave' });
+          await settle(8);
+        }
+        check('不悬停时不显示成交量读数（不占位）', !/量\s*[\d,.]+(?:万手|亿手|手)/.test(headText()),
+          headText().slice(0, 160));
+      }
+
       if (fullNode && typeof fullNode.props.onMouseLeave === 'function') {
         fullNode.props.onMouseLeave({ type: 'mouseleave' });
         await settle(8);
@@ -3119,10 +3240,119 @@ section('模拟盘（纸交易）');
   const txt = allText(tree);
   check('显示剩余现金', /现金/.test(txt), null);
   check('显示市值与总资产', /市值/.test(txt) && /总资产/.test(txt), null);
-  check('显示已实现盈亏', /已实现/.test(txt), null);
+  check('显示合计收益（不再单独标已实现）', /合计|总盈亏/.test(txt), null);
   check('列出模拟持仓', /通信ETF华夏/.test(txt), null);
   check('持仓表有成本/现价列', /成本/.test(txt) && /现价/.test(txt), null);
+
+  /* 持仓表合计行：用户拿顶部「总盈亏」去减这张表永远差一截，因为逐行是浮动盈亏，
+     总盈亏 = 浮动 + 已实现。合计行必须把「浮动合计」和「已实现」并列摆出来，
+     且两者相加要等于顶部总盈亏（fixture：-3 + 113 = 110）。 */
+  const simTable = findByClass(tree, 'dst-table')
+    .find((t) => /盈亏%/.test(allText(t)));
+  check('找得到模拟持仓表', !!simTable, null);
+  const tfoot = simTable && collect(simTable).find((n) => n.tag === 'tfoot');
+  check('持仓表有合计行 tfoot', !!tfoot, null);
+  const footTxt = tfoot ? allText(tfoot) : '';
+  check('合计行标了「合计」', /合计/.test(footTxt), footTxt);
+  check('合计行 = 各持仓合计盈亏之和 -50.00', /-50\.00/.test(footTxt), footTxt);
+  check('合计行市值 = 各持仓市值之和', /4,020\.00/.test(footTxt), footTxt);
+  check('合计行股数 = 各持仓股数之和', /6,000/.test(footTxt), footTxt);
+  /* 表格里逐行已经是「合计盈亏」，下面这一行只留结论（总盈亏 + 总收益率），
+     拆解（持仓浮动 / 已实现）收进 title——用户明确说「只看最后的结果」。 */
+  const footRows = tfoot ? collect(tfoot).filter((n) => n.tag === 'tr') : [];
+  check('合计区只有一行', footRows.length === 1, footRows.length);
+  const sumCells = footRows[0] ? collect(footRows[0]).filter((n) => n.tag === 'td') : [];
+  check('合计行只占表头那 7 列（不越界）', sumCells.length === 7, sumCells.length);
+  const sumEl = findByClass(tree, 'dst-sim-sum')[0];
+  check('持仓区有一行「总盈亏」小结', !!sumEl, null);
+  const eqTxt = sumEl ? allText(sumEl) : '';
+  check('小结只摆结论：总盈亏 +110.00 与收益率 +0.11%',
+    /\+\s?110\.00/.test(eqTxt) && /\+0\.11%/.test(eqTxt), eqTxt);
+  check('小结不再摆「= 持仓浮动 + 已实现」的算式（收进 title）',
+    !/持仓浮动|已实现/.test(eqTxt)
+      && /持仓浮动/.test(String((sumEl && sumEl.props && sumEl.props.title) || '')), eqTxt);
+  // 小结必须在 .dst-tscroll 外面，否则窄侧栏下又要横向拖着看
+  check('总盈亏不在横向滚动容器里（窄侧栏也读得到）',
+    !findByClass(tree, 'dst-tscroll').some((t) => /总盈亏/.test(allText(t))),
+    findByClass(tree, 'dst-tscroll').map((t) => allText(t).slice(0, 60)));
+
+  /* 表里没有的票（已清仓）才需要点名：它们兑现的钱算进了总盈亏，但没有行可看。
+     还拿着的票不在这重复——表格那一行已经是合计口径。 */
+  const whyEl = findByClass(tree, 'dst-sim-why')[0];
+  check('持仓区有一行「已清仓」点名', !!whyEl, null);
+  const whyTxt = whyEl ? allText(whyEl) : '';
+  check('点名清仓的那只（机器人ETF银华 +160.00）',
+    /机器人ETF银华/.test(whyTxt) && /\+160\.00/.test(whyTxt), whyTxt);
+  check('还拿着的票不在这一行重复（通信ETF华夏 不在）', !/通信ETF华夏/.test(whyTxt), whyTxt);
+  /* 点持仓里的一行 → 弹窗里给这只票的买入/卖出/合计收益（用户要的就是这个） */
+  const holdRows = collect(simTable).filter((n) => n.tag === 'tr'
+    && String((n.props && n.props.className) || '').includes('dst-row-click'));
+  check('持仓每行都可以点开', holdRows.length === SIM_STATE.account.positions.length, holdRows.length);
+  check('默认不弹窗', findByClass(tree, 'dst-sp').length === 0, null);
+  check('持仓标题提示可以点', /点一行看收益/.test(allText(tree)), null);
+  /* 行里的「盈亏」直接就是合计（浮动 + 已实现），不再叠副行：
+     用户要的是「一眼看到最后结果」，两行数字反而要多算一遍。 */
+  const pnlCells = collect(holdRows[0]).filter((n) => n.tag === 'td');
+  const pnlCell = pnlCells[1];
+  check('持仓行「盈亏」= 合计 -50.00（单个数字，不叠副行）',
+    pnlCell ? allText(pnlCell).trim() === '-50.00' : false, pnlCell && allText(pnlCell));
+  check('盈亏% 跟着合计算（-50 / 4,023 成本 = -1.24%）',
+    pnlCells[2] ? /-1\.24%/.test(allText(pnlCells[2])) : false, pnlCells[2] && allText(pnlCells[2]));
+  check('「盈亏」列标题有口径提示（合计 = 浮动 + 已实现）', (() => {
+    const th = collect(simTable).filter((n) => n.tag === 'th')[1];
+    return !!th && /合计盈亏/.test(String(th.props.title || ''));
+  })(), null);
+  holdRows[0].props.onClick({ preventDefault() {}, stopPropagation() {} });
+  await settle(2);
+  const sp = findByClass(tree, 'dst-sp')[0];
+  check('点一行弹出明细弹窗', !!sp, null);
+  const dTxt = sp ? allText(sp).replace(/\s+/g, ' ') : '';
+  check('弹窗标题是这只票', /通信ETF华夏/.test(dTxt) && /515050/.test(dTxt), dTxt);
+  check('弹窗有现价与成本', /0\.670 -0\.07%/.test(dTxt) && /成本 0\.671/.test(dTxt), dTxt);
+  /* 用户明确要求：已实现 / 买入卖出金额 / 手续费都不用铺开，只给总收益。 */
+  check('弹窗只给结论：合计收益 -50.00 -1.24%',
+    /合计收益 -50\.00 -1\.24%/.test(dTxt), dTxt);
+  check('弹窗不再列已实现/手续费/买卖金额',
+    !/已实现|手续费|买入 [\d,]+ 股|卖出 [\d,]+ 股/.test(dTxt), dTxt);
+  const spTable = sp ? collect(sp).find((n) => n.tag === 'table') : null;
+  check('弹窗里列这只票的成交流水', !!spTable, null);
+  check('流水 = 表头 + 2 笔', spTable ? collect(spTable).filter((n) => n.tag === 'tr').length === 3 : false, null);
+  check('流水带买入/卖出价', spTable ? /0\.670/.test(allText(spTable)) && /0\.700/.test(allText(spTable)) : false, null);
+  /* 弹窗定高：流水放在自己的滚动容器里，头/合计不动，笔数多了只滚这一块 */
+  const spList = sp ? findByClass(sp, 'dst-sp-list')[0] : null;
+  check('流水有独立的滚动容器 dst-sp-list', !!spList, null);
+  /* 金额列写全两位，不缩成「1.46万」——一排数字要能直接对账 */
+  check('流水金额写全两位小数（不缩写成万）', spTable
+    ? /670\.00/.test(allText(spTable)) && /2,800\.00/.test(allText(spTable)) && !/万/.test(allText(spTable))
+    : false, spTable && allText(spTable));
+  // 点遮罩关闭
+  const scrim = findByClass(tree, 'dst-peek-scrim')[0];
+  check('弹窗有遮罩可点空白关闭', !!scrim, null);
+  if (scrim) { scrim.props.onClick({}); await settle(2); }
+  check('点遮罩关掉弹窗', findByClass(tree, 'dst-sp').length === 0, null);
+  // 也能从「已清仓」那一行直接点开
+  const whyBtn = collect(tree).find((n) => n.tag === 'button'
+    && String(n.props.className || '') === 'dst-why-item');
+  check('「已清仓」的名字可点开明细', !!whyBtn, null);
+  if (whyBtn) { whyBtn.props.onClick({ preventDefault() {}, stopPropagation() {} }); await settle(2); }
+  check('点名字也弹窗', findByClass(tree, 'dst-sp').length === 1, null);
+  const spClose = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).trim() === '✕'
+    && /关闭/.test(String(n.props.title || '')));
+  check('弹窗有 ✕ 关闭按钮', !!spClose, null);
+  if (spClose) { spClose.props.onClick({}); await settle(2); }
+  check('✕ 也能关掉弹窗', findByClass(tree, 'dst-sp').length === 0, null);
+  // 三数闭环：浮动 + 已实现 = 顶部总盈亏
+  check('浮动合计 + 已实现 = 顶部总盈亏', (() => {
+    const acc = SIM_STATE.account;
+    const float = acc.positions.reduce((a, p) => a + (p.pnl || 0), 0);
+    return Math.abs(float + acc.realized - acc.totalPnl) < 1e-9;
+  })(), SIM_STATE.account);
   check('有「模拟成交」按钮', collect(tree).some((n) => n.tag === 'button' && allText(n.kids).includes('模拟成交')));
+
+  /* 「已实现明细」那张表已经取消：每只票的买卖/已实现都收进弹窗，
+     这里只断言旧的折叠表不再出现（避免又加回来变成两处口径）。 */
+  check('不再有独立的「已实现明细」表', !findByClass(tree, 'dst-table')
+    .some((t) => /已实现/.test(allText(t)) && /余仓/.test(allText(t))), null);
   let err = null;
   try { clickText('模拟成交'); } catch (e) { err = e; }
   await settle(6);
@@ -3254,13 +3484,13 @@ section('模拟盘（纸交易）');
   check('有一键预设「止损：亏 5% 全卖」', !!presetBtn);
   check('预设按钮带说明 title', presetBtn && String(presetBtn.props.title || '').includes('保命规则'), null);
   check('八个预设按钮齐全', ['止盈：赚 15% 卖一半', '大赚 30% 清仓', '追踪止盈：从高点回落 8% 卖',
-    '金叉买入：MA5 上穿 MA10', '放量 + 突破 20 日高点 才买', '死叉清仓：MA5 下穿 MA10', '跌破 5% 先问 AI']
+    '金叉 + 已收K放量 才买', '放量 + 突破 20 日高点 才买', '死叉减半：MA5 下穿 MA10', '跌破 5% 先问 AI']
     .every((t) => collect(tree).some((n) => n.tag === 'button' && allText(n.kids).includes(t))), null);
-  // 量化条件：条件下拉含金叉/放量/突破/追踪止盈 9 项；可加条件（AND）
+  // 量化条件：条件下拉含金叉/放量/突破/追踪止盈；可加条件（AND）
   const condSel = collect(tree).find((n) => n.tag === 'select' && n.props.title === '规则条件');
-  check('条件下拉 9 项（含量化条件）', condSel && collect(condSel).filter((n) => n.tag === 'option').length === 9,
+  check('条件下拉 10 项（含量化条件 + 已收K放量）', condSel && collect(condSel).filter((n) => n.tag === 'option').length === 10,
     condSel && collect(condSel).filter((n) => n.tag === 'option').length);
-  check('条件含 MA 金叉/放量/突破/追踪止盈', ['maGolden', 'volSpike', 'highBreak', 'trailDown']
+  check('条件含 MA 金叉/放量/突破/追踪止盈', ['maGolden', 'volSpike', 'volUp', 'highBreak', 'trailDown']
     .every((v) => collect(condSel).some((n) => n.tag === 'option' && n.props.value === v)), null);
   const addCondBtn = collect(tree).find((n) => n.tag === 'button' && n.props.title && String(n.props.title).includes('再加一个条件'));
   check('有「＋条件」按钮（条件 AND 组合）', !!addCondBtn);
@@ -3269,6 +3499,23 @@ section('模拟盘（纸交易）');
   if (presetBtn) { presetBtn.props.onClick({}); await settle(8); }
   check('预设点击触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === setSaveBefore + 6, null);
   check('预设点击后重拉 /sim/state', fetchLog.filter((u) => u.includes('/sim/state')).length >= stateBefore + 2, null);
+
+  /* 死叉减半：预设必须是 50% 而不是清仓（MA 死叉在震荡市假信号多，一次清光会被反复打脸） */
+  const deadPreset = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('死叉减半：MA5 下穿 MA10'));
+  check('死叉预设说明写着「假信号多、留一半」', deadPreset && /假信号/.test(String(deadPreset.props.title || '')), deadPreset && deadPreset.props.title);
+  if (deadPreset) { deadPreset.props.onClick({}); await settle(8); }
+  const pctInputs = collect(tree).filter((n) => n.tag === 'input' && /成交比例%/.test(String(n.props.title || '')));
+  check('死叉减半规则的比例是 50', pctInputs.some((n) => String(n.props.value) === '50'), pctInputs.map((n) => n.props.value));
+  check('买入比例标题写明「占总资产」', pctInputs.some((n) => /占总资产/.test(String(n.props.title || ''))), null);
+
+  /* 现金地板：代码级兜底（提示词里的「留 10% 现金」模型会当没看见） */
+  const floorInput = collect(tree).find((n) => n.tag === 'input' && /现金地板/.test(String(n.props.title || '')));
+  check('有现金地板输入框（默认 10）', !!floorInput && String(floorInput.props.value) === '10', floorInput && floorInput.props.value);
+  const saveBeforeFloor = fetchLog.filter((u) => u.includes('/settings/save')).length;
+  if (floorInput) { floorInput.props.onChange({ target: { value: '20' } }); await settle(6); }
+  check('现金地板改动触发设置保存', fetchLog.filter((u) => u.includes('/settings/save')).length === saveBeforeFloor + 1, null);
+  const floorInput2 = collect(tree).find((n) => n.tag === 'input' && /现金地板/.test(String(n.props.title || '')));
+  check('现金地板保存后显示新值 20（不弹回 10）', !!floorInput2 && String(floorInput2.props.value) === '20', floorInput2 && floorInput2.props.value);
 
   // 手动跑一轮 → POST /sim/auto，完成后提示 + 刷新
   const autoBefore = fetchLog.filter((u) => u.includes('/sim/auto')).length;
@@ -3401,6 +3648,266 @@ section('模拟盘（纸交易）');
     check('行情恢复后没有压暗行', findByClass(tree, 'dst-stale').length === 0,
       findByClass(tree, 'dst-stale').length);
   }
+
+  /* 回归：宿主没重启（老版本 /sim/state 不返回 realizedBySymbol）时，
+     客户端要按成交流水自己算，否则点开弹窗看到的已实现是 0，
+     用户得等 DSH 重启才生效。fixture 流水：买 1000@0.67 费5、卖 1000@0.70 费5
+     → 均价 (0.67*1000+5)/1000 = 0.675，已实现 (0.70-0.675)*1000-5 = +20，卖光后余仓 0。 */
+  {
+    const keep = SIM_STATE.account.realizedBySymbol;
+    const keepTrades = SIM_STATE.trades;
+    // 前面的「清空模拟盘」用例已把 trades 清成空数组，这里显式给两条流水
+    SIM_STATE.trades = [
+      { id: 'fb1', symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏',
+        side: 'buy', price: 0.67, shares: 1000, fee: 5, date: '2026-11-28', at: 1 },
+      { id: 'fb2', symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏',
+        side: 'sell', price: 0.70, shares: 1000, fee: 5, date: '2026-11-29', at: 2 },
+    ];
+    delete SIM_STATE.account.realizedBySymbol;
+    const refBtn5 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+    if (refBtn5) { refBtn5.props.onClick({}); await settle(8); }
+    // 持仓已被清空，从「已清仓」那一行点进去看这只票
+    const fbBtn = collect(tree).find((n) => n.tag === 'button'
+      && String(n.props.className || '') === 'dst-why-item' && /通信ETF华夏/.test(allText(n.kids)));
+    check('宿主没给 realizedBySymbol 时客户端自己算出已实现', !!fbBtn, null);
+    if (fbBtn) { fbBtn.props.onClick({ preventDefault() {}, stopPropagation() {} }); await settle(2); }
+    const fbSp = findByClass(tree, 'dst-sp')[0];
+    check('已清仓那行也能点开弹窗', !!fbSp, null);
+    if (fbSp) {
+      const fbTxt = allText(fbSp).replace(/\s+/g, ' ');
+      check('自算结果挂在通信ETF华夏上', /通信ETF华夏/.test(fbTxt), fbTxt);
+      /* 持仓行（fixture 里还留着 6,000 股）浮动 -3.00，加上自算的已实现 +20.00 */
+      check('自算合计收益 = 浮动 -3 + 已实现 +20 = +17.00 +0.42%',
+        /合计收益 \+17\.00 \+0\.42%/.test(fbTxt), fbTxt);
+      check('已清仓弹窗不列买卖金额/手续费', !/手续费|买入 [\d,]+ 股/.test(fbTxt), fbTxt);
+      const fbScrim = findByClass(tree, 'dst-peek-scrim')[0];
+      if (fbScrim) { fbScrim.props.onClick({}); await settle(2); }
+    }
+    SIM_STATE.account.realizedBySymbol = keep;
+    SIM_STATE.trades = keepTrades;
+    const refBtn6 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+    if (refBtn6) { refBtn6.props.onClick({}); await settle(8); }
+    check('恢复宿主字段后回到宿主口径（行合计 -50.00 / 清仓 +160.00）',
+      /-50\.00/.test(allText(tree)) && /\+160\.00/.test(allText(tree)), null);
+  }
+}
+
+section('四层量化面板');
+{
+  /* 面板整体包在一个 <details> 里：展开才拉 /quant/state（40 只日 K，默认不该白拉）。 */
+  const quantFold = () => collect(tree).find((n) => n.tag === 'details' && n.props && n.props.id === 'dst-quant-fold');
+  check('模拟盘页有量化折叠块', !!quantFold(), null);
+
+  const beforeQuant = fetchLog.filter((u) => u.includes('/quant/state')).length;
+  check('折叠时没有白拉 /quant/state', beforeQuant === 0, beforeQuant);
+
+  const fold = quantFold();
+  check('折叠块标题写明四层用途', /量化/.test(allText(fold.kids)), allText(fold.kids));
+  check('未启用时 hint 是「默认关闭」', /默认关闭/.test(allText(fold.kids)), allText(fold.kids));
+
+  fold.props.onToggle({ currentTarget: { open: true } });
+  await settle(12);
+  check('展开后拉了一次 /quant/state',
+    fetchLog.filter((u) => u.includes('/quant/state')).length === 1,
+    fetchLog.filter((u) => u.includes('/quant')));
+
+  let txt = allText(tree);
+  check('四层标题都在（信号/组合/风控/执行）',
+    /① 信号/.test(txt) && /② 组合/.test(txt) && /③ 风控/.test(txt) && /④ 执行/.test(txt), txt.slice(0, 300));
+  check('显示候选池命中数（used/total）', /候选 6\/6 只/.test(txt), null);
+
+  /* ---- ① 信号：排名列表 ---- */
+  const ranks = findByClass(tree, 'dst-qrow');
+  check('排名列表渲染出来', ranks.length === 3, ranks.length);
+  check('第 1 名带高亮类 dst-qrow-top', ranks.filter((n) => /dst-qrow-top/.test(String(n.props.className || ''))).length >= 1,
+    ranks.map((n) => n.props.className));
+  check('第 1 名是黄金ETF（分数最高）', /黄金ETF/.test(allText(ranks[0].kids)), allText(ranks[0].kids));
+  check('第 1 名显示分数 71.67', /71\.67/.test(allText(ranks[0].kids)), allText(ranks[0].kids));
+  check('第 4 名（topK=3 之外）不带高亮', !/dst-qrow-top/.test(String(ranks[2].props.className || '')),
+    ranks[2].props.className);
+  check('第 4 名是通信ETF华夏', /通信ETF华夏/.test(allText(ranks[2].kids)), allText(ranks[2].kids));
+  /* 排名行默认不展开因子细节；点一下才展开（省得 8 个因子条一直挂着） */
+  check('点之前没有因子明细', findByClass(tree, 'dst-qbar').length === 0, findByClass(tree, 'dst-qbar').length);
+  const row1 = () => findByClass(tree, 'dst-qrow')[0];
+  row1().props.onClick({});
+  await settle(6);
+  check('点排名行展开因子明细', findByClass(tree, 'dst-qbar').length === 3, findByClass(tree, 'dst-qbar').length);
+  const bars = findByClass(tree, 'dst-qbar');
+  check('因子条按贡献度降序（趋势 20 最大）', /趋势/.test(allText(bars[0].kids)), allText(bars[0].kids));
+  check('因子条写出带单位的值（1.17%）', /1\.17%/.test(allText(bars[0].kids)), allText(bars[0].kids));
+  check('因子条宽度按 rank 百分比', (() => {
+    // style 是对象（{width:'100%'}），不是字符串 —— 直接读 props.style.width
+    const fill = collect(bars[0].kids).find((n) => n.tag === 'span'
+      && /dst-qbar-f/.test(String((n.props && n.props.className) || '')));
+    return !!(fill && fill.props.style && String(fill.props.style.width) === '100%');
+  })(), collect(bars[0].kids).map((n) => n.props && n.props.className));
+  check('展开行显示一句话解释', /评分 71\.67（第 1 名/.test(allText(findByClass(tree, 'dst-qdetail')[0].kids)), null);
+  const row1b = () => findByClass(tree, 'dst-qrow')[0];
+  row1b().props.onClick({});
+  await settle(6);
+  check('再点一次收起因子明细', findByClass(tree, 'dst-qbar').length === 0, findByClass(tree, 'dst-qbar').length);
+
+  /* ---- ② 组合 / ③ 风控：参数输入框 ---- */
+  /* 量化面板里的数字输入框：dst-num 这个类在模拟盘别处也用（股数/价格/阈值），
+     所以必须限定在 .dst-quant 之内，否则会把整页的输入框都数进来。
+     注意每次 settle() 都会重建整棵树，根节点必须现取，不能一次抓到闭包里。 */
+  const quantRoot = () => findByClass(tree, 'dst-quant')[0];
+  check('量化面板有独立根节点 dst-quant', !!quantRoot(), null);
+  const qInputs = () => collect(quantRoot()).filter((n) => n.tag === 'input'
+    && /dst-num/.test(String((n.props && n.props.className) || '')))
+    .map((n) => n.props);
+  const cfgInputs = qInputs();
+  check('量化面板 11 个参数输入框', cfgInputs.length === 11, cfgInputs.length);
+  const numOf = (v) => qInputs().find((p) => String(p.value) === String(v));
+  check('topK 输入框回填 3', !!numOf(3), qInputs().map((p) => p.value));
+  check('minScore 回填 55', !!numOf(55), null);
+  check('stopLossPct 回填 -8', !!numOf(-8), null);
+  check('maxInvestPct 回填 80', !!numOf(80), null);
+
+  /* 风控体检条：总资产 / 仓位 / 回撤 / 可动用 */
+  const risk = findByClass(tree, 'dst-qrisk')[0];
+  check('风控体检条渲染', !!risk, null);
+  check('风控显示总资产', /总资产 49312\.28/.test(allText(risk.kids)), allText(risk.kids));
+  check('风控显示仓位百分比', /仓位 41\.9%/.test(allText(risk.kids)), allText(risk.kids));
+  check('风控显示可动用资金', /可动用 18805\.72/.test(allText(risk.kids)), allText(risk.kids));
+  check('未熔断时不显示「今天不再买入」', !/今天不再买入/.test(txt), null);
+
+  /* 熔断态：宿主把 halted=true 与 reasons 一起给出来，面板必须换文案 */
+  const keepRisk = QUANT_STATE.risk;
+  QUANT_STATE.risk = {
+    ...keepRisk, halted: true, investable: 0,
+    reasons: ['组合回撤 12.4% 超过熔断线 12%'],
+  };
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+  const haltedTxt = allText(tree);
+  check('熔断态显示「已熔断」并带原因', /已熔断：组合回撤 12\.4%/.test(haltedTxt), haltedTxt.slice(0, 400));
+  check('熔断态把「可动用」换成「今天不再买入」', /今天不再买入/.test(haltedTxt), null);
+  QUANT_STATE.risk = keepRisk;
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+
+  /* 该卖清单：exits 非空时列出来 */
+  const keepExits = QUANT_STATE.exits;
+  QUANT_STATE.exits = [{ symbol: 'sh515050', name: '通信ETF华夏', why: '排名掉到第 4，超出保持区' }];
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+  check('有该卖标的时列出「今天该卖」',
+    /今天该卖：通信ETF华夏（排名掉到第 4/.test(allText(tree)), allText(tree).slice(0, 500));
+  QUANT_STATE.exits = keepExits;
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+
+  /* 写参数：失焦才提交，且只提交改的那一个键（不能整体覆盖，否则 lastRun 被抹掉） */
+  const settingsBefore = { ...STATE.settings };
+  const savesBefore = itemSaveLog.length;
+  const topKInput = () => qInputs().find((p) => String(p.value) === String(QUANT_CFG.topK)) || qInputs()[0];
+  const tk = topKInput();
+  check('找得到 topK 输入框', !!tk && String(tk.value) === '3', tk && tk.value);
+  const savesNow = () => fetchLog.filter((u) => u.includes('/settings/save')).length;
+  const saveCount0 = savesNow();
+  tk.onChange({ target: { value: '4' } });
+  await settle(4);
+  check('输入过程中不提交（只改草稿）', savesNow() === saveCount0, savesNow() - saveCount0);
+  tk.onBlur({ target: { value: '4' } });
+  await settle(8);
+  check('失焦后提交一次设置', savesNow() === saveCount0 + 1, savesNow() - saveCount0);
+  const lastCfg = (STATE.settings.simQuant || {});
+  check('只写 topK 这一个键', lastCfg.topK === 4 && lastCfg.minScore === 55, lastCfg);
+  check('没把整个 cfg 覆盖成空（key 数量不变）',
+    Object.keys(lastCfg).length >= Object.keys(QUANT_CFG).length, Object.keys(lastCfg).length);
+  check('保留 lastRun/cashFloorPct 这类非策略字段',
+    lastCfg.lastRun === '' && lastCfg.cashFloorPct === 10, { lastRun: lastCfg.lastRun, cashFloorPct: lastCfg.cashFloorPct });
+
+  /* 非法输入不提交。注意 topK 已经被写成 4，这里要按「值是 4」去找那个框。 */
+  const tk2 = qInputs().find((p) => String(p.value) === '4');
+  check('改完后输入框回填宿主的值 4', !!tk2, qInputs().map((p) => p.value));
+  const saveCount1 = savesNow();
+  tk2.onBlur({ target: { value: 'abc' } });
+  await settle(6);
+  check('非数字输入不提交', savesNow() === saveCount1, savesNow() - saveCount1);
+  const tk3 = qInputs().find((p) => String(p.value) === '4');
+  tk3.onKeyDown({ key: 'Enter', preventDefault() {}, currentTarget: { value: '3', blur() {} } });
+  await settle(8);
+  check('回车提交新值', savesNow() === saveCount1 + 1, savesNow() - saveCount1);
+  check('回车把 topK 写回 3', (STATE.settings.simQuant || {}).topK === 3, STATE.settings.simQuant && STATE.settings.simQuant.topK);
+  STATE.settings = settingsBefore;
+
+  /* 启用开关 */
+  const enableBox = collect(tree).find((n) => n.tag === 'input' && n.props.type === 'checkbox'
+    && String(n.props.title || '').includes('量化交易开关'));
+  check('有「启用」勾选框', !!enableBox, null);
+  check('默认不勾选', enableBox && enableBox.props.checked === false, enableBox && enableBox.props.checked);
+  const saveCount2 = savesNow();
+  enableBox.props.onChange({ target: { checked: true } });
+  await settle(8);
+  check('勾选后把 enabled 写进设置',
+    savesNow() === saveCount2 + 1 && (STATE.settings.simQuant || {}).enabled === true,
+    { saves: savesNow() - saveCount2, enabled: (STATE.settings.simQuant || {}).enabled });
+
+  /* ---- ④ 执行：回测 ---- */
+  const btBtn = () => collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('跑回测'));
+  check('有「用当前参数跑回测」按钮', !!btBtn(), null);
+  check('回测前提示预计耗时', /约需 1~3 秒/.test(allText(tree)), null);
+  btBtn().props.onClick({});
+  await settle(14);
+  check('点了回测就发 POST /quant/backtest',
+    fetchLog.filter((u) => u.includes('/quant/backtest')).length === 1,
+    fetchLog.filter((u) => u.includes('/quant')));
+  check('回测请求带上当前 cfg', (QUANT_BT_LOG[0] || {}).cfg && QUANT_BT_LOG[0].cfg.topK === 3,
+    QUANT_BT_LOG[0] && QUANT_BT_LOG[0].cfg && QUANT_BT_LOG[0].cfg.topK);
+  txt = allText(tree);
+  check('回测结果给出区间与笔数', /374 交易日 · 成交 161 笔 · 2025-04-21→2026-12-10/.test(txt), null);
+  const btcells = findByClass(tree, 'dst-qbt-row');
+  check('回测指标共 7 格', btcells.length === 7, btcells.length);
+  check('总收益带正号', /\+17%/.test(txt), null);
+  check('最大回撤显示成负数', /-14\.92%/.test(txt), null);
+  check('夏普 0.83', /0\.83/.test(txt), null);
+  check('胜率 53.6%', /53\.6%/.test(txt), null);
+  check('赢/亏/平仓次数分开记', /15 赢 \/ 13 亏，共 28 次平仓/.test(txt), null);
+  check('给了「等权买入并持有」对照说明', /对照：同一批标的等权买入并持有/.test(txt), null);
+
+  /* 回测失败要把错误摆出来，不能静默，也不能让上一次的成功指标留在屏幕上
+     （留着比报错更危险：用户会以为新参数跑出来还是这个结果） */
+  QUANT_BT_FAIL = true;
+  const btBefore = QUANT_BT_LOG.length;
+  btBtn().props.onClick({});
+  await settle(14);
+  check('失败也发了请求', QUANT_BT_LOG.length === btBefore + 1, QUANT_BT_LOG.length - btBefore);
+  txt = allText(tree);
+  check('回测失败显示宿主给的错误', /候选池里没有足够的日 K 数据/.test(txt), txt.slice(0, 400));
+  check('失败后旧指标被清掉（不留上一次的结果）', !/374 交易日/.test(txt), null);
+  check('失败后不出现 undefined%/NaN', !/undefined|NaN/.test(txt), txt.slice(0, 300));
+  QUANT_BT_FAIL = false;
+  btBtn().props.onClick({});
+  await settle(14);
+  check('恢复后重新出结果', /374 交易日 · 成交 161 笔/.test(allText(tree)), null);
+  check('恢复后错误消失', !/候选池里没有足够的日 K 数据/.test(allText(tree)), null);
+
+  /* 面板加载失败 */
+  const keepErr = FAULT;
+  FAULT = 'auth';
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(10);
+  check('取数失败时给「量化数据加载失败」', /量化数据加载失败/.test(allText(tree)), allText(tree).slice(0, 300));
+  /* 失败态必须留下重试入口：否则「重算排名」跟着错误一起消失，用户只能关掉折叠块重开 */
+  const retryBtn = () => collect(tree).find((n) => n.tag === 'button' && /重算排名|重试中/.test(allText(n.kids)));
+  check('失败态仍有重试按钮', !!retryBtn(), allText(tree).slice(0, 200));
+  check('失败态给出可操作说明', /稍后重试即可/.test(allText(tree)), null);
+  const fetchBeforeRetry = fetchLog.filter((u) => u.includes('/quant/state')).length;
+  FAULT = keepErr;
+  retryBtn().props.onClick({});
+  await settle(12);
+  check('点重试会重新拉 /quant/state',
+    fetchLog.filter((u) => u.includes('/quant/state')).length === fetchBeforeRetry + 1,
+    fetchLog.filter((u) => u.includes('/quant/state')).length - fetchBeforeRetry);
+  check('恢复后错误消失', !/量化数据加载失败/.test(allText(tree)), allText(tree).slice(0, 200));
+  check('恢复后排名列表回来了', findByClass(tree, 'dst-qrow').length === 3, findByClass(tree, 'dst-qrow').length);
 }
 
 section('财报 / 除权日历');
@@ -3450,6 +3957,42 @@ section('ETF 信息行（IOPV / 溢价 / 净值）');
     await settle(10);
     check('非 ETF 选中时不渲染 ETF 信息行', findByClass(tree, 'dst-etf-line').length === 0, null);
   }
+}
+
+section('ETF 价格三位小数（>1 元的 ETF 也不能截成两位）');
+{
+  // 用户反馈的原样复现：518660 现价 7.681、159652 现价 1.200 都要显示三位。
+  // 老实现按「价格绝对值 < 1」判小数位，7.681 会被截成 7.68 —— 这条就是那次回归的守门人。
+  check('fmtPrice 用代码判 ETF（不再按价格大小判）',
+    code.includes('if (isEtfCode(code)) return nf(n, 3);'), null);
+  check('ETF 判定规则与 providers 一致（5xxxxx / 15x 16x 18x）',
+    /\/\^\(5\\d\{5\}\|1\[568\]\\d\{4\}\)\$\//.test(code), null);
+
+  const etfGold = mkItem({ symbol: 'sh518660', code: '518660', name: '黄金ETF基金', price: 7.681, prevClose: 7.6, shares: 6000, cost: 7.5 });
+  const etfTech = mkItem({ symbol: 'sz159652', code: '159652', name: '通信ETF银华', price: 1.2, prevClose: 1.19, shares: 0 });
+  STATE.items.push(etfGold, etfTech);
+  STATE.strip.push(etfGold, etfTech);
+
+  clickTitle('立即刷新行情');
+  await settle(16);
+
+  const etfTxt = allText(tree);
+  check('>1 元的 ETF 现价显示三位（7.681）', /7\.681/.test(etfTxt), etfTxt.slice(0, 240));
+  check('>1 元的 ETF 没被截成两位（不出现孤零零的 7.68）',
+    !/(?<![\d.])7\.68(?![\d])/.test(etfTxt), null);
+  check('1.2 元的 ETF 补足三位（1.200）', /1\.200/.test(etfTxt), null);
+  check('个股仍是两位（茅台 1,680.50）', /1,?680\.50/.test(etfTxt), null);
+  check('行情胶囊里 ETF 也是三位',
+    findByClass(tree, 'dst-chip').some((n) => /7\.681/.test(allText(n))), null);
+
+  // 用完把夹具恢复，后面的「每只标的只占一行」等行数断言依赖原来的两只持仓
+  STATE.items = STATE.items.filter((x) => x.code !== '518660' && x.code !== '159652');
+  STATE.strip = STATE.strip.filter((x) => x.code !== '518660' && x.code !== '159652');
+  clickTitle('立即刷新行情');
+  await settle(16);
+  check('夹具已恢复（医保… 回到两只持仓）',
+    collect(tree).filter((n) => n.tag === 'tr' && typeof n.props.onClick === 'function').length === 2,
+    collect(tree).filter((n) => n.tag === 'tr' && typeof n.props.onClick === 'function').length);
 }
 
 section('价格预警');

@@ -542,6 +542,51 @@ section('输出结构必须双向给价（v6：持仓也要给买入价）');
   check('ETF 板块段没有超额行（quote 在但 proxy 前提变了也照算）', etfPack.text.includes('个股相对首个板块'), null);
 }
 
+// 喂给模型的数字也必须遵守 ETF 三位小数：0.712 写成 0.71 会让模型把支撑位算偏
+{
+  const q = { price: 0.712, prevClose: 0.708, open: 0.709, high: 0.716, low: 0.705, change: 0.004, changePct: 0.56, provider: 'eastmoney' };
+  const etf = buildDataPack({
+    symbol: 'sh515050', name: '通信ETF华夏', code: '515050', quote: q,
+    trendSummary: summarizeTrends({ prevClose: 0.708, points: [
+      { time: '09:31', price: 0.709, avg: 0.710, open: 0.709 },
+      { time: '14:57', price: 0.712, avg: 0.711, open: 0.709 },
+    ] }, '515050'),
+    bookSummary: summarizeBook({ bids: [{ price: 0.711, volume: 1200 }], asks: [{ price: 0.712, volume: 900 }] }, '515050'),
+    asOf: new Date('2026-11-11T06:17:00Z'),
+  });
+  check('ETF 数据包现价三位', etf.text.includes('现价 0.712'), etf.text.split('\n')[3]);
+  check('ETF 数据包昨收/开高低三位',
+    etf.text.includes('昨收 0.708') && etf.text.includes('今开 0.709')
+      && etf.text.includes('0.716') && etf.text.includes('0.705'), null);
+  check('ETF 涨跌额三位（0.004，不是 0.00）', etf.text.includes('涨跌 0.004'), null);
+  check('ETF 分时也三位', etf.text.includes('现 0.712'), null);
+  check('ETF 盘口也三位', etf.text.includes('买1 0.711') && etf.text.includes('卖1 0.712'), null);
+  check('ETF 不出现被截成两位的价格', !/(?<![\d.])0\.71(?![\d])/.test(etf.text), etf.text);
+
+  // 个股不受影响，仍两位
+  const stock = buildDataPack({
+    symbol: 'sh600519', name: '贵州茅台', code: '600519',
+    quote: { price: 1680.5, prevClose: 1670, open: 1672.3, high: 1690.8, low: 1665.1, change: 10.5, changePct: 0.63, provider: 'eastmoney' },
+    asOf: new Date('2026-11-11T06:17:00Z'),
+  });
+  check('个股仍是两位（1680.50）', stock.text.includes('现价 1680.50'), null);
+  check('个股涨跌额仍是两位（10.50，不补 10.500）',
+    stock.text.includes('涨跌 10.50') && !/涨跌 10\.500/.test(stock.text), null);
+  check('个股不补第三位', !/1680\.500/.test(stock.text), null);
+
+  // K 线明细：60 根 CSV 里的价格也按 ETF 三位
+  const etfCandles = [
+    { date: '2026-11-10', open: 0.709, high: 0.716, low: 0.705, close: 0.712, volume: 123456 },
+  ];
+  check('condenseCandles 传 code 后 ETF 三位',
+    condenseCandles(etfCandles, 60, '日K', '515050').includes('0.712'), null);
+  check('condenseCandles 不传 code 时退化成个股两位',
+    condenseCandles(etfCandles, 60, '日K').includes('0.71'), null);
+  check('condenseCandles 从 symbol 也能认出 ETF',
+    condenseCandles(etfCandles, 60, '日K', '').includes('0.71')
+      && condenseCandles(etfCandles, 60, '日K', '515050').includes('0.712'), null);
+}
+
 console.log(`\n==== 通过 ${pass} / 失败 ${fail} ====`);
 if (fail) {
   console.log('失败项:');
