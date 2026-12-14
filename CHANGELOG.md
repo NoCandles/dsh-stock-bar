@@ -1,5 +1,10 @@
 # 更新日志
 
+## 1.16.3（2026-12-14）
+
+- **修复：点开模拟盘弹窗时「闪一下」**。1.16.2 去掉遮罩的压暗后仍会闪，根因是两层叠加：① 弹窗外壳 `Modal` 以前先 `useState(null)` 原地渲染一帧，那一刻内容还挂在带 `transform` 的 `.dst-panel` 里，`position:fixed` 相对面板定位、被面板 `overflow:hidden` 裁剪，下一帧 `setHost` 后才 portal 到 `body` 跳到窗口中央；② 卡片自带 0.14s 淡入上移动画（`dst-peekin`）。现在 `host` 在 render 里用 `useMemo` 建好、`useLayoutEffect` 同步 append 到 `body`，第一帧就是整窗口的 portal；入场动画整段删掉，点了就直接出现。引擎设置（AI / 策略规则 / 量化）、持仓明细、K 线三个弹窗都受益。
+- **自检**：`verify-client.mjs` 加 2 条断言（Modal host 首帧就绪 / 弹出层无入场动画），client 1144 → 1146；`verify.mjs --offline` 440、`verify-quant.mjs` 225、`verify-analysis.mjs` 187 不变。
+
 ## 1.16.2（2026-12-14）
 
 - **调整：模拟盘里的弹窗不再压暗整个窗口**。引擎设置（AI / 策略规则 / 量化）、持仓明细、K 线这三个弹窗共用一层 `.dst-peek-scrim`，以前是 `rgba(0,0,0,.42)` 的黑色遮罩，打开后行情条和持仓表都被盖暗。现在去掉背景色，只保留一层透明的点击层：卡片照旧浮在上面，点空白处依然关闭，只是不再挡住看行情。

@@ -189,8 +189,9 @@ body[data-ds-dark-theme] .dst-theme{--dst-up:#ff6b6b;--dst-down:#2fd08a;
 .dst-peek{width:min(860px,calc(100vw - 32px));max-height:min(76vh,680px);overflow:auto;
   background-color:var(--dst-base);background-image:linear-gradient(var(--dst-bg),var(--dst-bg));
   border:1px solid var(--dst-border);border-radius:12px;margin:auto;
-  box-shadow:0 18px 60px rgba(0,0,0,.4);padding:12px;animation:dst-peekin .14s ease-out}
-@keyframes dst-peekin{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:translateY(0)}}
+  box-shadow:0 18px 60px rgba(0,0,0,.4);padding:12px}
+/* 弹出层不做入场动画（v1.16.3，2026-12-14）：用户要的是「点了就出现」，
+   opacity 0→1 的淡入 + 上移同样会被看成「闪一下」，所以整段 keyframes 删掉，别再加回来。 */
 .dst-link{color:var(--dst-accent,#4c8dff);text-decoration:none;border-bottom:1px dashed currentColor}
 .dst-link:hover{filter:brightness(1.2)}
 .dst-panel-head{display:flex;align-items:center;gap:8px;padding:7px 10px;flex:none;

@@ -40,18 +40,25 @@
     /* 弹窗外壳：把内容 portal 到 document.body。
        侧栏容器只要带 transform / filter / contain，它就是 position:fixed 的包含块，
        弹窗会退化成「贴着侧栏、上下都被裁掉」（2026-12-11 用户「显示不全」）。
-       挂到 body 之后 inset:0 才是真正整窗口，既不会被裁也不会盖不住。 */
+       挂到 body 之后 inset:0 才是真正整窗口，既不会被裁也不会盖不住。
+       v1.16.3（2026-12-14 用户「点弹窗的时候还是会闪一下」）：host 在 render 里就建好
+       （useMemo），layout effect 里同步 append 到 body —— 第一帧就是 body 下的整窗口 portal。
+       以前用 useState(null) 先原地渲染一帧：那时还挂在 .dst-panel（带 transform）里，
+       position:fixed 相对面板、被 overflow 裁剪，下一帧才挪到窗口中央，看起来就是闪一下。
+       注意：无 createPortal（离线测试替身 / SSR）仍退回原地渲染 children。 */
     function Modal(props) {
-      const [host, setHost] = useState(null);
-      useEffect(() => {
-        if (!createPortal || typeof document === 'undefined' || !document.body) return undefined;
+      const host = useMemo(() => {
+        if (!createPortal || typeof document === 'undefined' || !document.body) return null;
         const el = document.createElement('div');
         el.className = 'dst-modal-host dst-theme';
-        document.body.appendChild(el);
-        setHost(el);
-        return () => { if (el.parentNode) el.parentNode.removeChild(el); };
+        return el;
       }, []);
-      if (!host || !createPortal) return props.children;
+      useLayoutEffect(() => {
+        if (!host) return undefined;
+        document.body.appendChild(host);
+        return () => { if (host.parentNode) host.parentNode.removeChild(host); };
+      }, [host]);
+      if (!host) return props.children;
       return createPortal(props.children, host);
     }
 

@@ -4414,6 +4414,21 @@ section('四层量化面板');
     return !!scrim && !!peek && /overflow:auto/.test(scrim[1]) && /align-items:flex-start/.test(scrim[1])
       && /margin:auto/.test(peek[1]);
   })(), null);
+  /* v1.16.3：弹窗「闪一下」的两个根因 —— ① 以前 Modal 用 useState(null) 首帧先原地渲染，
+     那时还挂在带 transform 的 .dst-panel 里：position:fixed 相对面板、被 overflow 裁剪，
+     下一帧 setHost 后才挪到窗口中央；② 卡片自己有 0.14s 淡入 + 上移。现在 host 在 render
+     里用 useMemo 建好、useLayoutEffect 同步 append 到 body，第一帧就是 body 下的整窗口
+     portal；入场动画 keyframes 整段删掉，点了就直接出现。 */
+  check('弹窗 host 首帧就绪（useMemo 建 host + useLayoutEffect 同步上树），不再先原地画一帧', (() => {
+    const m = /function Modal\(props\) \{([\s\S]*?)\n    \}/.exec(source);
+    if (!m) return false;
+    const body = m[1];
+    return body.includes('const host = useMemo(') && body.includes('useLayoutEffect(')
+      && body.includes('document.body.appendChild(host)')
+      && !body.includes('setHost');
+  })(), null);
+  check('弹出层没有入场动画（不淡入、不上移，点了直接出现）', !/dst-peekin/.test(source)
+    && !/\.dst-peek\{[^}]*animation:/.test(source.replace(/\n\s*/g, '')), null);
   const row1b = () => findByClass(tree, 'dst-qrow')[0];
   row1b().props.onClick({});
   await settle(6);

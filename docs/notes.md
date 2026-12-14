@@ -233,6 +233,14 @@ node scripts/peek-pack.mjs sh600519 short
   `background` 是 `none`——这个 class 被模拟盘三个弹窗（引擎设置 / 持仓明细 / K 线）共用，
   谁也别再给它加 `rgba(0,0,0,…)` 或毛玻璃；否则行情条和持仓表又被盖暗。`verify-client.mjs`
   有一条样式断言盯着它，改成半透明黑会直接红。
+- **弹窗「闪一下」的真正根因（v1.16.3）**：只去掉遮罩的压暗不够。`10-dock.js` 的 `Modal` 外壳
+  以前用 `useState(null)` 等 effect 里建好 host 再 `setHost`，首帧内容先原地渲染——那时还在带
+  `transform` 的 `.dst-panel` 里，`position:fixed` 相对面板、被 `overflow:hidden` 裁剪，下一帧
+  portal 到 `body` 才跳到窗口中央；再加上 `.dst-peek` 自己的 `dst-peekin` 淡入上移动画，看起来就是
+  「闪一下」。现在 host 在 render 里用 `useMemo` 建好、`useLayoutEffect` 同步 `appendChild` 到
+  `body`，第一帧就是整窗口 portal（无 `createPortal` 的离线替身仍退回原地渲染 children）；
+  `.dst-peek` 的入场动画已整段删除。`verify-client.mjs` 有两条断言盯着「host 首帧就绪」和
+  「没有 `dst-peekin`」，别改回 `setHost` 的写法，也别再给弹出层加淡入/上移。
 - **表格自己的横向滚动条**：`.dst-tscroll{overflow-x:auto;max-width:100%;overscroll-behavior-x:contain}`。
   `overscroll-behavior-x` 是为了滚到边缘时不再把父级/页面一起带着横滑。**总盈亏小节放在这个容器外面**，
   否则滚到最右才看得到尾巴；合计/等式行也不参与 `tbody` 的 hover、不被压暗。

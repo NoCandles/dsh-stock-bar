@@ -18,6 +18,9 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const { useState, useEffect, useRef, useCallback, useMemo } = React;
+    /* 布局副作用：真 React 有 useLayoutEffect（弹出层首帧就上树，不会先原地画一帧再跳位）；
+       离线测试替身没有，退回 useEffect。 */
+    const useLayoutEffect = React.useLayoutEffect || useEffect;
 
     // 顶栏停靠栈需要把胶囊 portal 到共享容器里；离线 SSR 测试拿不到 DOM 时降级为原地渲染
     let ReactDOM = null;
