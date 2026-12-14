@@ -573,8 +573,12 @@
       // 还要等半秒才嵌回去）。改成事件驱动：
       //  · window resize          —— 窗口尺寸变了
       //  · ResizeObserver          —— 宿主布局变了（侧栏开合、tab 行换行）
-      //                              观察 documentElement + body + tab 行本身
-      //  · MutationObserver        —— 换页导致 tab 行出现 / 消失
+      //                              观察 documentElement + body + 中央面板 + header + tab 行
+      //  · MutationObserver        —— 只挂在宿主容器上，不再盯 document.body 整棵子树：
+      //                              · 会话 header（标签行所在的小容器）→ 子节点 / 受控属性
+      //                              · mainPanel（切全局面板 / 回会话时子节点被换掉、
+      //                                data-global-panel 增删）→ 重绑 header 观察器并标脏
+      //                              · frame 的少量布局属性（侧栏开合、动画起止）→ 标脏
       // 三者都只做「标脏」，同一帧里多次触发合并成一次重渲染。
       const [dockTick, setDockTick] = useState(0);
       useEffect(() => {
@@ -653,28 +657,128 @@
         window.addEventListener('resize', bump);
         const cleanups = [];
         // 布局变化：宿主侧栏开合、tab 行换行、页头高度变化，最终都会改变
-        // 根元素或 body 的尺寸，所以观察这两个 + tab 行本身
-        if (typeof ResizeObserver === 'function') {
+        // 根元素 / body / 中央面板的尺寸，所以先观察这几个 + 后挂上来的 tab 行。
+        const ro = { inst: null, seen: [] };
+        try {
+          if (typeof ResizeObserver === 'function') {
+            ro.inst = new ResizeObserver(bump);
+            for (const t of [document.documentElement, document.body]) {
+              if (!t) continue;
+              ro.inst.observe(t);
+              ro.seen.push(t);
+            }
+            cleanups.push(() => ro.inst.disconnect());
+          }
+        } catch { ro.inst = null; }
+        const roWatch = (t) => {
+          if (!ro.inst || !t || ro.seen.indexOf(t) >= 0) return;
+          ro.seen.push(t);
+          try { ro.inst.observe(t); } catch { /* 观察不到就只靠 resize */ }
+        };
+
+        // 宿主外壳（AppFrame）：右侧栏列固定带 data-rightbar-col，它前一个兄弟是
+        // 中央列，中央列唯一的子节点是 mainPanel。面板切换时 mainPanel 的子节点
+        // 会整棵换掉，但 mainPanel 本身一直在（data-global-panel 随之增删）。
+        const hostPanel = () => {
           try {
-            const ro = new ResizeObserver(bump);
-            const targets = [document.documentElement, document.body];
-            const row = typeof document.querySelector === 'function'
-              ? document.querySelector('[data-conversation-tabs]') : null;
-            if (row) targets.push(row);
-            for (const t of targets) if (t) ro.observe(t);
-            cleanups.push(() => ro.disconnect());
-          } catch { /* 观察不到就只靠 resize */ }
-        }
-        // 换页：tab 行会被挂上 / 摘掉，只有 DOM 变更能告诉我们
-        if (typeof MutationObserver === 'function' && document.body) {
+            if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
+            const rb = document.querySelector('[data-rightbar-col]');
+            const center = rb && rb.previousElementSibling;
+            return (center && center.firstElementChild) || null;
+          } catch { return null; }
+        };
+        // 会话 header = 标签行的祖先 <header>（data-conversation-tabs 在它里面）；
+        // 没有 tab 行（空白会话 / 切走）时用常驻的 header 锚点 data-conversation-header-leading
+        // 找父节点。header 整棵在切到全局面板时会卸载，所以下面还必须观察常驻的 mainPanel。
+        const headerIn = (panel) => {
+          if (!panel || typeof panel.querySelector !== 'function') return null;
           try {
-            const mo = new MutationObserver(bump);
-            mo.observe(document.body, { childList: true, subtree: true });
-            cleanups.push(() => mo.disconnect());
-          } catch { /* 同上 */ }
+            const row = panel.querySelector('[data-conversation-tabs]');
+            for (let el = row, i = 0; el && i < 16; i += 1) {
+              if (String(el.tagName || '').toUpperCase() === 'HEADER') return el;
+              el = el.parentElement || el.parentNode || null;
+            }
+            const lead = panel.querySelector('[data-conversation-header-leading]');
+            if (lead && lead.parentElement) return lead.parentElement;
+            return panel.querySelector('header[data-window-drag]') || null;
+          } catch { return null; }
+        };
+        let headerEl = null;
+        let headerMo = null;
+        let panelMo = null;
+        let frameMo = null;
+        let bootMo = null;
+        const watchHeader = (panel) => {
+          const next = headerIn(panel);
+          if (next === headerEl) return;
+          if (headerMo) { try { headerMo.disconnect(); } catch { /* 已断开 */ } headerMo = null; }
+          headerEl = next;
+          if (!next || typeof MutationObserver !== 'function') return;
+          try {
+            // 只盯标签行所在的 header 小容器：宿主往对话区流式输出、弹提示都在
+            // header 外面，不会再把这里叫醒。属性变化只放行真正影响停靠位置的几个。
+            headerMo = new MutationObserver(bump);
+            headerMo.observe(next, {
+              childList: true, subtree: true,
+              attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
+            });
+            roWatch(next);
+          } catch { headerMo = null; }
+        };
+        const attach = () => {
+          const panel = hostPanel();
+          if (!panel) return false;
+          roWatch(panel);
+          const row0 = typeof document.querySelector === 'function'
+            ? document.querySelector('[data-conversation-tabs]') : null;
+          if (row0) roWatch(row0);
+          if (typeof MutationObserver === 'function') {
+            try {
+              // 换页：mainPanel 的直接子节点被换掉、或 data-global-panel 增删。
+              // 不订 subtree —— 会话内容怎么变都不归这里管。
+              panelMo = new MutationObserver(() => { watchHeader(panel); bump(); });
+              panelMo.observe(panel, {
+                childList: true,
+                attributes: true,
+                attributeFilter: ['data-global-panel'],
+              });
+            } catch { panelMo = null; }
+            try {
+              // 外壳状态：侧栏 / 右栏开合、拖拽 / 动画起止都反映在 frame 的这几个
+              // 属性上。不订 style，动画中间每帧变化的是样式而不是这些属性。
+              const center = panel.parentElement;
+              const frame = center && center.parentElement;
+              if (frame) {
+                frameMo = new MutationObserver(bump);
+                frameMo.observe(frame, {
+                  attributes: true,
+                  attributeFilter: ['data-animating', 'data-sidebar-collapsed', 'data-sidebar-drawer',
+                    'data-rightbar-collapsed', 'data-rightbar-fullscreen', 'data-dragging'],
+                });
+              }
+            } catch { frameMo = null; }
+          }
+          watchHeader(panel);
+          return true;
+        };
+        if (!attach()) {
+          // 刚挂载还没渲染出宿主外壳（或测试替身里没有这套外壳）：临时在 body
+          // 上看 childList（不订属性），外壳一出现立刻换成上面的窄观察器。
+          if (typeof MutationObserver === 'function' && document.body) {
+            try {
+              bootMo = new MutationObserver(() => {
+                if (attach()) { bootMo.disconnect(); bootMo = null; }
+              });
+              bootMo.observe(document.body, { childList: true, subtree: true });
+            } catch { bootMo = null; }
+          }
         }
         return () => {
           for (const fn of cleanups) fn();
+          for (const mo of [bootMo, headerMo, panelMo, frameMo]) {
+            if (!mo) continue;
+            try { mo.disconnect(); } catch { /* 已断开 */ }
+          }
           if (trailing) { clearTimeout(trailing); trailing = 0; }
           window.removeEventListener('resize', bump);
         };

@@ -908,6 +908,10 @@ const styleTags = [];
  *  tab 行（client 端回落到固定停靠点）。测试里赋一个带 getBoundingClientRect
  *  的节点来模拟宿主渲染出的标签行。 */
 let tabsRowAnchor = null;
+/** 假宿主外壳的右侧栏列（data-rightbar-col）。停靠跟随的新观察器靠
+ *  「右栏列 → 前一个兄弟（中央列）→ 第一个子节点（mainPanel）」找宿主容器；
+ *  这个替身设上后，client 就不再往 document.body 上挂 MutationObserver。 */
+let hostRightbar = null;
 /** 所有 document.createElement 出来的节点。K 线 canvas 是命令式创建再挂到 ref 上的，
  *  不在 React 树里，只能靠这个登记表找到。 */
 const createdEls = [];
@@ -1051,6 +1055,7 @@ const document = {
     const m = /style\[data-plugin-css=["']?(.+?)["']?\]/.exec(String(sel));
     if (m) return styleTags.find((s) => s.dataset.pluginCss === m[1]) || null;
     if (String(sel) === '[data-conversation-tabs]') return tabsRowAnchor;
+    if (String(sel) === '[data-rightbar-col]') return hostRightbar;
     return null;
   },
   querySelectorAll: () => [],
@@ -1137,9 +1142,10 @@ const localStorage = {
   get length() { return localStorageMap.size; },
 };
 
+const resizeObservers = [];
 class ResizeObserver {
-  constructor(cb) { this.cb = cb; }
-  observe() {} unobserve() {} disconnect() {}
+  constructor(cb) { this.cb = cb; this.targets = []; this.dead = false; resizeObservers.push(this); }
+  observe(t) { this.targets.push(t); } unobserve() {} disconnect() { this.dead = true; }
 }
 
 // MutationObserver 替身：记录活着的实例，测试可以手动触发（真浏览器里
@@ -2253,6 +2259,183 @@ section('行情条停靠会话视图');
     if (brandToReopen && typeof brandToReopen.props.onClick === 'function') brandToReopen.props.onClick();
     await settle(8);
   }
+}
+
+section('停靠跟随只挂宿主容器（不再盯 document.body 整棵子树）');
+{
+  const barOf = () => collect(tree).find((n) => String(n.props && n.props.className || '').startsWith('dst-bar'));
+  const rootOf = () => collect(tree).find((n) => String(n.props && n.props.className || '').includes('dst-root'));
+  const pillOf = () => collect(tree).find((n) => String(n.props && n.props.className || '') === 'dst-dock');
+
+  // 假宿主外壳（AppFrame）：frame > (center > mainPanel) | rightbar-col
+  const hostFrame = makeNode('div');
+  const hostCenter = makeNode('div');
+  const hostPanelNode = makeNode('div');
+  const hostHeader = makeNode('header');
+  hostHeader.__attrs['data-window-drag'] = '';
+  const hostLead = makeNode('div');
+  hostLead.__attrs['data-conversation-header-leading'] = '';
+  const hostCol = makeNode('div');
+  const hAnchor = makeNode('div');
+  hAnchor.__attrs['data-conversation-tabs'] = '';
+  let hRowRect = { left: 248, top: 104, right: 920, bottom: 132, width: 672, height: 28, x: 248, y: 104 };
+  hAnchor.getBoundingClientRect = () => ({ ...hRowRect });
+  const hBtn = makeNode('button'); hBtn.__attrs['role'] = 'tab';
+  let hBtnRect = { left: 240, top: 98, right: 285, bottom: 133, width: 45, height: 35, x: 240, y: 98 };
+  hBtn.getBoundingClientRect = () => ({ ...hBtnRect });
+  hAnchor.querySelector = (sel) => (String(sel) === '[role="tab"]' ? hBtn : null);
+  const hSib = makeNode('div');
+  let hSibRect = { left: 920, top: 98, right: 944, bottom: 133, width: 24, height: 35, x: 920, y: 98 };
+  hSib.getBoundingClientRect = () => ({ ...hSibRect });
+  hAnchor.nextElementSibling = hSib;
+  let hColRect = { left: 240, top: 90, right: 1440, bottom: 900, width: 1200, height: 810, x: 240, y: 90 };
+  hostCol.getBoundingClientRect = () => ({ ...hColRect });
+  hAnchor.parentElement = hostCol;
+  hostCol.parentElement = hostHeader;
+  hostHeader.parentElement = hostPanelNode;
+  hostHeader.appendChild(hostLead);
+  hostPanelNode.appendChild(hostHeader);
+  // mainPanel.querySelector 按「在会话页 / 在全局面板」切换：
+  // 全局面板（插件页）时会话 root 连同 header 整棵卸载，这里全返回 null。
+  let hostView = 'conversation';
+  hostPanelNode.querySelector = (sel) => {
+    if (hostView !== 'conversation') return null;
+    const s = String(sel);
+    if (s === '[data-conversation-tabs]') return hAnchor;
+    if (s === '[data-conversation-header-leading]') return hostLead;
+    if (s === 'header[data-window-drag]') return hostHeader;
+    return null;
+  };
+  hostCenter.firstElementChild = hostPanelNode;
+  hostPanelNode.parentElement = hostCenter;
+  hostCenter.parentElement = hostFrame;
+  const rightbar = makeNode('div');
+  rightbar.previousElementSibling = hostCenter;
+  hostRightbar = rightbar;
+  tabsRowAnchor = hAnchor;
+  documentElement.clientWidth = 1440;
+  window.innerWidth = 1440;
+
+  check('进入本段时未停靠、条可见', STATE.settings.barDocked === false && !!barOf(), STATE.settings.barDocked);
+  const dockBtn = collect(tree).find((n) => String(n.props && n.props.title || '').includes('嵌入会话视图'));
+  dockBtn.props.onClick();
+  await settle(12);
+  check('宿主外壳在场时重新停靠', STATE.settings.barDocked === true, STATE.settings.barDocked);
+
+  const alive = aliveObservers();
+  const headerMo = alive.find((o) => o.target === hostHeader);
+  const panelMo = alive.find((o) => o.target === hostPanelNode);
+  const frameMo = alive.find((o) => o.target === hostFrame);
+  check('MutationObserver 挂在会话 header 小容器上（childList + 受控属性白名单）',
+    !!headerMo && !!headerMo.opts && headerMo.opts.childList === true
+      && Array.isArray(headerMo.opts.attributeFilter)
+      && headerMo.opts.attributeFilter.includes('class'),
+    headerMo && headerMo.opts);
+  check('MutationObserver 挂在 mainPanel 上（只看直接子节点 + data-global-panel）',
+    !!panelMo && panelMo.opts && panelMo.opts.childList === true && panelMo.opts.subtree !== true
+      && Array.isArray(panelMo.opts.attributeFilter)
+      && panelMo.opts.attributeFilter.length === 1
+      && panelMo.opts.attributeFilter[0] === 'data-global-panel',
+    panelMo && panelMo.opts);
+  check('MutationObserver 挂在 frame 上（只订布局属性，不订 style）',
+    !!frameMo && frameMo.opts && frameMo.opts.attributes === true && !frameMo.opts.subtree
+      && Array.isArray(frameMo.opts.attributeFilter)
+      && frameMo.opts.attributeFilter.includes('data-animating')
+      && frameMo.opts.attributeFilter.includes('data-sidebar-collapsed')
+      && frameMo.opts.attributeFilter.includes('data-rightbar-collapsed')
+      && !frameMo.opts.attributeFilter.includes('style'),
+    frameMo && frameMo.opts);
+  check('没有任何 MutationObserver 挂在 document.body 整棵子树上',
+    alive.every((o) => o.target !== document.body),
+    alive.map((o) => (o.target && o.target.tagName) || null));
+  const ros = resizeObservers.filter((r) => !r.dead);
+  check('ResizeObserver 观察了中央面板与会话 header（侧栏开合/换行都能感知）',
+    ros.some((r) => r.targets.indexOf(hostPanelNode) >= 0)
+      && ros.some((r) => r.targets.indexOf(hostHeader) >= 0),
+    ros.map((r) => r.targets.map((t) => t.tagName)));
+  check('停靠后的位置与旧路径一致（top=93px / marginLeft=946px）',
+    !!rootOf() && String(rootOf().props.style.top) === '93px'
+      && !!barOf() && String(barOf().props.style.marginLeft) === '946px',
+    { top: rootOf() && rootOf().props.style.top, left: barOf() && barOf().props.style.marginLeft });
+
+  // 收起面板（胶囊只在「条收起」时出现；面板开着时切页条仍然横在页面上，这是既有行为）
+  const closeBtn = collect(tree).find((n) => String(n.props && n.props.title || '') === '收起面板');
+  check('停靠中面板处于展开态（先收起再验证切页收胶囊）', !!closeBtn, !!closeBtn);
+  if (closeBtn) { closeBtn.props.onClick(); await settle(8); }
+
+  // ---- 切到全局面板（插件页）：会话 root 连同 header / tab 行整棵卸载 ----
+  hostView = 'global';
+  tabsRowAnchor = null;
+  const pmo = aliveObservers().find((o) => o.target === hostPanelNode);
+  pmo.cb([], pmo);
+  await settle(12);
+  check('切到全局面板：胶囊出现、条收起（不靠 resize）',
+    !!pillOf() && !barOf(), { pill: !!pillOf(), bar: !!barOf() });
+  check('切页后旧 header 的观察器已断开（不挂在卸掉的 header 上）',
+    aliveObservers().every((o) => o.target !== hostHeader),
+    aliveObservers().map((o) => (o.target && o.target.tagName) || null));
+  check('切到全局面板后 mainPanel 观察器仍在（回会话靠它）',
+    aliveObservers().some((o) => o.target === hostPanelNode),
+    aliveObservers().map((o) => (o.target && o.target.tagName) || null));
+
+  // ---- 回到会话页：mainPanel 观察器再次被叫醒，header 是新的 DOM 节点 ----
+  const newHeader = makeNode('header');
+  newHeader.__attrs['data-window-drag'] = '';
+  const newLead = makeNode('div');
+  newLead.__attrs['data-conversation-header-leading'] = '';
+  newLead.parentElement = newHeader;
+  newHeader.appendChild(newLead);
+  newHeader.parentElement = hostPanelNode;
+  const newCol = makeNode('div');
+  newCol.getBoundingClientRect = () => ({ ...hColRect });
+  const newAnchor = makeNode('div');
+  newAnchor.__attrs['data-conversation-tabs'] = '';
+  newAnchor.getBoundingClientRect = () => ({ ...hRowRect });
+  newAnchor.querySelector = (sel) => (String(sel) === '[role="tab"]' ? hBtn : null);
+  newAnchor.nextElementSibling = hSib;
+  newAnchor.parentElement = newCol;
+  newCol.parentElement = newHeader;
+  hostView = 'conversation';
+  hostPanelNode.querySelector = (sel) => {
+    const s = String(sel);
+    if (s === '[data-conversation-tabs]') return newAnchor;
+    if (s === '[data-conversation-header-leading]') return newLead;
+    if (s === 'header[data-window-drag]') return newHeader;
+    return null;
+  };
+  tabsRowAnchor = newAnchor;
+  const pmo2 = aliveObservers().find((o) => o.target === hostPanelNode);
+  pmo2.cb([], pmo2);
+  await settle(12);
+  check('回到会话页：条自动嵌回标签行（不靠 resize）',
+    !!barOf() && String(barOf().props.style.marginLeft) === '946px',
+    { bar: !!barOf(), left: barOf() && barOf().props.style.marginLeft });
+  check('回会话页后观察器重绑到新 header（新节点、仍是活的）',
+    aliveObservers().some((o) => o.target === newHeader && o.opts && o.opts.childList === true),
+    aliveObservers().map((o) => (o.target && o.target.tagName) || null));
+
+  // ---- 标签行移动：只改 header 小容器，由 header 观察器驱动跟随 ----
+  hRowRect = { left: 248, top: 130, right: 1100, bottom: 158, width: 852, height: 28, x: 248, y: 130 };
+  hBtnRect = { left: 240, top: 124, right: 285, bottom: 159, width: 45, height: 35, x: 240, y: 124 };
+  hSibRect = { left: 1100, top: 124, right: 1124, bottom: 159, width: 24, height: 35, x: 1100, y: 124 };
+  const hmo = aliveObservers().find((o) => o.target === newHeader);
+  hmo.cb([], hmo);
+  await settle(12);
+  check('header 内结构变化触发重新量位（条跟着标签行走，不靠 resize）',
+    !!rootOf() && String(rootOf().props.style.top) === '119px'
+      && !!barOf() && String(barOf().props.style.marginLeft) === '1126px',
+    { top: rootOf() && rootOf().props.style.top, left: barOf() && barOf().props.style.marginLeft });
+
+  // 收尾：点 ⚓ 解除停靠，还原替身，避免影响后面的章节
+  const undockBtn = collect(tree).find((n) => String(n.props && n.props.title || '').includes('已嵌入会话视图'));
+  if (undockBtn) { undockBtn.props.onClick(); await settle(12); }
+  // 后面的副图/成本线等章节要用面板 → 重新点开（与上一段收尾一致）
+  const brandToReopen = collect(tree).find((n) => String(n.props && n.props.className || '') === 'dst-brand');
+  if (brandToReopen && typeof brandToReopen.props.onClick === 'function') brandToReopen.props.onClick();
+  await settle(8);
+  hostRightbar = null;
+  tabsRowAnchor = null;
+  check('新测试收尾：回到未停靠状态', STATE.settings.barDocked === false, STATE.settings.barDocked);
 }
 
 section('分时图（默认图型）');

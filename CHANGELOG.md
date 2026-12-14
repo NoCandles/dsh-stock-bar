@@ -1,5 +1,10 @@
 # 更新日志
 
+## 1.16.1（2026-12-14）
+
+- **修复：停靠条跟随的观察器不再盯整棵 body**。原来用 `new MutationObserver(bump)` 观察 `document.body` 的 `{ childList: true, subtree: true }` 来发现「切页 / 标签行出现或消失」——DSH 对话区流式输出时每一帧都在改 DOM，行情条被无谓唤醒，一轮回复里要空跑很多次。现在拆成三条窄观察器：① 会话 `header`（标签行所在的小容器，`childList + subtree`，属性只放行 `class` / `style` / `hidden` / `aria-hidden`）；② 常驻的 `mainPanel`（只 `childList` + `data-global-panel`；切到全局面板时 header 整棵被卸载，靠它感知并重绑）；③ 外壳 `frame` 的布局属性（侧栏/右栏开合、拖拽/动画起止，不订 `style`）。`ResizeObserver` 也顺手补上 `mainPanel` 与 `header`。初次挂载若宿主外壳还没渲染出来，临时在 `body` 上看 `childList`，外壳一出现立刻换成窄观察器。
+- **自检**：`verify-client.mjs` 补 16 条停靠回归（切全局面板靠 `mainPanel` 观察器收胶囊、回会话把观察器重绑到新 header、header 内结构变化触发重新量位、旧 header 的观察器已断开），client 1127 → 1143；`verify.mjs --offline` 440、`verify-quant.mjs` 225、`verify-analysis.mjs` 187 数字不变。
+
 ## 1.16.0（2026-12-14）
 
 - **新增：本地日 K 缓存接进行情条**（`GET /kline` 支持磁盘兜底）。插件早就在 `portfolio.json` 同目录落一份 `kline-daily.json`（量化、复盘共用，最多 80 只、单只 ≥26 根才写），但行情条自己的 `/kline` 路由一直只读内存、不碰它 —— 行情源一挂，K 线面板就是空白。现在日线（`period=day&adjust=pre`）走「内存 → 磁盘 → 网络」：熔断期内直接回磁盘旧数据，网络失败也回磁盘旧数据并标 `stale:true`，客户端在图上挂一条「离线数据 · 截至 xxx」黄条。没做「当天磁盘命中就优先返回」是有意的：盘中最后一根 K 得靠网络刷新，早上落盘那份会把当日 K 冻住。

@@ -247,6 +247,18 @@ node scripts/peek-pack.mjs sh600519 short
 - **`health` 的版本号从 `package.json` 读**：`PLUGIN_VERSION` 用 `createRequire(import.meta.url)` 取同目录上一层的
   `package.json`，代码里不再写第二份常量（之前硬编码 1.0.0，自检页一直显示旧版本）。
 
+- **停靠跟随的观察器（v1.16.1）**：`90-ticker.js` 的停靠 effect 里，`MutationObserver` 拆成三条窄的——
+  会话 `header`（标签行所在的小容器：`childList + subtree`，属性只放行 `class` / `style` /
+  `hidden` / `aria-hidden`）、常驻的 `mainPanel`（只 `childList` + `data-global-panel`，
+  切全局面板时会话树连 header 一起卸载，靠它重绑）、外壳 `frame` 的布局属性（侧栏/右栏开合、
+  拖拽/动画起止，不订 `style`）。切页判定全部落在 `mainPanel` 上：子节点被换掉 ≠ 会话页，
+  `[data-conversation-tabs]` 在哪个 `header` 里就把观察器挂到哪个 header。**别再改回
+  `observe(document.body, {childList,subtree})`**：DSH 流式输出每帧都在改对话区 DOM，
+  一轮回复会空叫醒行情条几十次。首次挂载若宿主外壳还没出现（或测试替身没有外壳），
+  先在 `body` 上看 `childList` 兜底，`attach()` 成功就立刻断开换成窄观察器。
+  `ResizeObserver` 同步补 `mainPanel` 与 `header`（`documentElement`/`body` 的宽度在侧栏
+  开合动画里不变，只靠它们会漏）。
+
 ## 四层量化（lib/quant.js）
 
 面板里的「量化（排序选股）」是**纯函数内核 + 一层薄路由**：`lib/quant.js` 不碰网络、不碰
