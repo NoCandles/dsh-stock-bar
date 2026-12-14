@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.16.0（2026-12-14）
+
+- **新增：本地日 K 缓存接进行情条**（`GET /kline` 支持磁盘兜底）。插件早就在 `portfolio.json` 同目录落一份 `kline-daily.json`（量化、复盘共用，最多 80 只、单只 ≥26 根才写），但行情条自己的 `/kline` 路由一直只读内存、不碰它 —— 行情源一挂，K 线面板就是空白。现在日线（`period=day&adjust=pre`）走「内存 → 磁盘 → 网络」：熔断期内直接回磁盘旧数据，网络失败也回磁盘旧数据并标 `stale:true`，客户端在图上挂一条「离线数据 · 截至 xxx」黄条。没做「当天磁盘命中就优先返回」是有意的：盘中最后一根 K 得靠网络刷新，早上落盘那份会把当日 K 冻住。
+- **修复：手续费两套口径合并**。成交流水这边原本写死「万 2.5、最低 5 元」，量化/回测读 `settings.simQuant` 的 `feeBps`/`minFee` —— 用户把费率改成万 1.2 后，真实流水仍按万 2.5 记，回测说赚 12%、实盘只有 9%。现在 `lib/quant.js` 导出唯一的 `feeOf(amount, cfg)`，`tradeFee()` 直接复用它（只多做一次分位取整），5 处调用点一并改掉。
+- **修复：日键统一按北京日**。5 处 `new Date().toISOString().slice(0,10)`（当日流水去重、同日不许买回、AI 提示里的日期、定时任务去重、`raw.date` 兜底）在凌晨 0–8 点会算成前一天，与 `shDayKey()` 的北京日对不上。现在全部走 `shanghaiDay()`；`dayShift()` 里保留的 UTC 切片是纯 `YYYY-MM-DD` 字符串加减，没有时区语义。
+- **修复：量化定时器失败也静默 3 分钟**。`runQuantTick` 原本先 `quantPlanAt = Date.now()` 再 `await quantPlan()`，抛错时时间戳已经置位，要等满 3 分钟才重试，日志里一句都没有。现在计划 `try/catch` 成 `{ok:false,error}`，失败只压 60 秒（`QUANT_RETRY_MS`）、成功才占满窗口，调仓腿 `plan2` 同样处理。
+- **自检**：`verify.mjs` 新增 23 条守卫（`feeOf` 五种口径、源码里不许再出现 0.00025、日键不许裸 `toISOString`、tick 置位顺序，以及打桩模拟「上游全断」验证磁盘兜底 + stale 标记 + 周线不冒用日 K），`--offline` 从 417 涨到 440。
+
 ## 1.15.3（2026-12-14）
 
 - **修复：发布到 npm 的包里没有截图**（`package.json` 的 `files` 白名单缺 `assets/` 与 `screenshots.json`）。仓库里一直有 `screenshots.json` 和 4 张截图（行情条 / 持仓 / K 线 / AI 复盘，合计约 320 KB），但白名单只列了 `lib`、`locale`、`icon.svg`、`cordis.patch.yml`、两个 README 和 LICENSE，所以 1.15.2 及更早的包打出来只有 14 个文件 —— 截图清单在包里、图片不在，插件市场装下来截图位是空的。现在白名单补上这两项，`npm pack` 实测 19 个文件（14 + 4 张图 + `screenshots.json`）。只改打包配置，代码与自检数字均不变。

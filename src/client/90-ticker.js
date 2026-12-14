@@ -383,16 +383,25 @@
                                     }))
                               : (klineErr
                                   ? h('div', { className: 'dst-empty dst-err' }, `K线加载失败：${klineErr}`)
-                                  : h(KLineChart, {
-                                      candles: (kline && kline.candles) || [],
-                                      height: 320,
-                                      sub: subIndicator,
-                                      cost: selectedPos.held ? selectedPos.cost : null,
-                                      shares: selectedPos.held ? selectedPos.shares : 0,
-                                      title: `K线 · ${(PERIODS.find((p) => p[0] === period) || [, period])[1]}`,
-                                      onNeedMore: count < 800 ? () => setCount((c) => Math.min(800, c + 120)) : null,
-                                      code: selectedPos.code,
-                                    })),
+                                  : h('div', null,
+                                      // 行情源取不到时服务端会喂磁盘里的旧收盘数据（stale:true），
+                                      // 这里必须说明「这不是今天的实时形态」，否则用户会拿旧图做判断
+                                      kline && kline.stale
+                                        ? h('div', {
+                                            className: 'dst-warn',
+                                            title: '行情源当前取不到 K 线，显示的是上次成功落盘的收盘数据',
+                                          }, `离线数据 · 截至 ${fmtWhen(kline.ts) || '上次成功拉取'}`)
+                                        : null,
+                                      h(KLineChart, {
+                                        candles: (kline && kline.candles) || [],
+                                        height: 320,
+                                        sub: subIndicator,
+                                        cost: selectedPos.held ? selectedPos.cost : null,
+                                        shares: selectedPos.held ? selectedPos.shares : 0,
+                                        title: `K线 · ${(PERIODS.find((p) => p[0] === period) || [, period])[1]}`,
+                                        onNeedMore: count < 800 ? () => setCount((c) => Math.min(800, c + 120)) : null,
+                                        code: selectedPos.code,
+                                      }))),
                           )
                         : h('div', { className: 'dst-empty' }, '分时图和 K 线图都在「设置 → 显示」里关掉了。'),
                       // ETF 专属信息行：IOPV（基金份额参考净值）/ 溢价率 / 最新单位净值。

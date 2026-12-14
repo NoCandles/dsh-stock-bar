@@ -1903,6 +1903,99 @@ section('量化复盘（P1-6：否决理由可回放 / 次日三指标）');
     && cleared.json.overlay.veto.length === 0 && cleared.json.overlay.vetoReasons.length === 0, cleared.json.overlay);
 }
 
+/* ---------------- 2026-12-14 四项优化：回归守卫 ---------------- */
+
+section('手续费：成交与回测共用 feeOf 一个公式');
+{
+  const { feeOf } = await import('../lib/quant.js');
+  check('默认口径 万2.5 / 最低5：1000 元按最低 5 元收', feeOf(1000, {}) === 5, feeOf(1000, {}));
+  check('默认口径：10 万元按万2.5 = 25 元', feeOf(100000, {}) === 25, feeOf(100000, {}));
+  check('改成万1.2 后 10 万元 = 12 元（成交这边也跟着变，不再写死）',
+    feeOf(100000, { feeBps: 1.2, minFee: 5 }) === 12, feeOf(100000, { feeBps: 1.2, minFee: 5 }));
+  check('最低佣金可下调到 0', feeOf(10000, { feeBps: 1, minFee: 0 }) === 1, feeOf(10000, { feeBps: 1, minFee: 0 }));
+  check('卖出按成交额绝对值算（负数不吃亏）', feeOf(-100000, { feeBps: 2, minFee: 0 }) === 20, feeOf(-100000, { feeBps: 2, minFee: 0 }));
+
+  // 源码守卫：成交侧不许再出现写死的万2.5 系数
+  const src = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8');
+  check('index.js 里没有 0.00025 这种写死佣金率', !src.includes('0.00025'));
+  check('index.js 引入并复用了 quant.js 的 feeOf', /from '\.\/quant\.js'/.test(src) && /feeOf\(/.test(src));
+  check('tradeFee 定义里不再自带 bps/minFee 兜底常量',
+    !/function tradeFee[\s\S]{0,500}?feeBps/.test(src));
+}
+
+section('日键：统一走北京日（shanghaiDay）');
+{
+  const src = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8');
+  check('没有裸 new Date().toISOString().slice 取日键（凌晨 0–8 点会切错天）',
+    !/new Date\(\)\.toISOString\(\)\.slice/.test(src));
+  check('shanghaiDay 存在且按 +8h 取', /function shanghaiDay[\s\S]{0,200}\+ 8 \* 3600 \* 1000/.test(src));
+}
+
+section('量化 tick：失败只等 60 秒，成功才占满 3 分钟窗口');
+{
+  const src = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8');
+  const retry = Number((src.match(/const QUANT_RETRY_MS = ([^;]+);/) || [])[1]?.trim().split('*')[0]);
+  check('QUANT_RETRY_MS 定义了（60 秒级重试）', Number.isFinite(retry) && retry === 60, retry);
+  const atPlan = src.indexOf('await quantPlan(');
+  const atSuccess = src.indexOf('quantPlanAt = Date.now();', atPlan);
+  check('先拿到计划成功再置位（顺序反了就会静默 3 分钟）', atPlan > 0 && atSuccess > atPlan);
+  check('失败分支用 GAP - RETRY 把下一次提前', /quantPlanAt = Date\.now\(\) - QUANT_PLAN_GAP_MS \+ QUANT_RETRY_MS/.test(src));
+}
+
+section('本地日 K 缓存：上游断了也能出图（打桩，不依赖网络）');
+{
+  const realFetch = globalThis.fetch;
+  const diskFile = path.join(tmpDir, 'kline-daily.json');
+  const sym = 'sz000999';
+  const bjDay = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+
+  // 80 根日 K，末根 close = 17.90；东财格式 date,open,close,high,low,...
+  const rows = [];
+  for (let i = 0; i < 80; i++) {
+    const d = new Date(Date.UTC(2026, 3, 1) + i * 86400000).toISOString().slice(0, 10);
+    const px = (10 + i * 0.1).toFixed(2);
+    rows.push([d, px, px, px, px, 10000 + i, 1e6, 1, 1, 1, 1].join(','));
+  }
+  const klineStub = { ok: true, status: 200, text: async () => JSON.stringify({ data: { name: '测试标的', klines: rows } }) };
+  globalThis.fetch = async (u) => {
+    if (String(u).includes('kline')) return klineStub;
+    throw new Error('stub: 只允许 K 线请求');
+  };
+
+  const first = await call(ctx, `/kline?symbol=${sym}&period=day&adjust=pre&count=60`);
+  check('联网时正常取到日 K', first.json.ok === true && first.json.candles.length >= 26, first.json.error || first.json.candles?.length);
+  check('联网结果不是 stale', !first.json.stale || first.json.stale === false, first.json.stale);
+
+  await new Promise((r) => setTimeout(r, 80)); // 等串行写盘落完
+  const disk = fs.existsSync(diskFile) ? JSON.parse(fs.readFileSync(diskFile, 'utf8')) : null;
+  check('够长的日 K 落进了磁盘缓存', !!(disk && disk.symbols && disk.symbols[sym]
+    && Array.isArray(disk.symbols[sym].candles) && disk.symbols[sym].candles.length >= 26),
+    disk ? Object.keys(disk.symbols || {}) : 'no file');
+  check('落盘日键是北京日（跨零点不会错位）', !!(disk && disk.symbols && disk.symbols[sym]
+    && disk.symbols[sym].day === bjDay.replace(/-/g, '')), disk?.symbols?.[sym]?.day + ' vs ' + bjDay);
+  const lastClose = disk?.symbols?.[sym]?.candles?.slice(-1)[0]?.close;
+
+  // 上游整个断掉
+  globalThis.fetch = async () => { throw new Error('fetch failed'); };
+
+  const a1 = await call(ctx, `/kline?symbol=${sym}&period=day&adjust=pre&count=60&fresh=1`);
+  check('上游断了仍然 ok（拿磁盘旧数据）', a1.json.ok === true, a1.json.error);
+  check('标记 stale，前端才能显示「离线数据」', a1.json.stale === true, a1.json.stale);
+  check('返回根数被 count 夹住', a1.json.candles.length === 60, a1.json.candles?.length);
+  check('内容就是上次落盘那份（末根收盘价一致）', a1.json.candles.slice(-1)[0].close === lastClose,
+    [a1.json.candles.slice(-1)[0].close, lastClose]);
+
+  // 再打两次，熔断打开，之后连 fetch 都不该再敲
+  await call(ctx, `/kline?symbol=${sym}&period=day&adjust=pre&count=60&fresh=1`);
+  const a3 = await call(ctx, `/kline?symbol=${sym}&period=day&adjust=pre&count=60&fresh=1`);
+  check('熔断期内照样出图（不空面板）', a3.json.ok === true && a3.json.stale === true, a3.json);
+
+  const week = await call(ctx, `/kline?symbol=${sym}&period=week&adjust=pre&count=60&fresh=1`);
+  check('周线不冒用日 K 缓存（形态不同）', week.json.ok === false, week.json.ok);
+
+  globalThis.fetch = realFetch;
+}
+
 section('卸载');
 {
   for (const e of ctx.effects) if (typeof e.disposer === 'function') e.disposer();

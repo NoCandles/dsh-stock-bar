@@ -1,6 +1,6 @@
 {
   "name": "dsh-stock-bar",
-  "version": "1.15.3",
+  "version": "1.16.0",
   "type": "module",
   "scripts": {
     "build": "node scripts/build-client.mjs",
