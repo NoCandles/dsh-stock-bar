@@ -1,6 +1,6 @@
 {
   "name": "dsh-stock-bar",
-  "version": "1.15.2",
+  "version": "1.15.3",
   "type": "module",
   "scripts": {
     "build": "node scripts/build-client.mjs",
@@ -50,6 +50,8 @@
   "files": [
     "lib",
     "locale",
+    "assets",
+    "screenshots.json",
     "icon.svg",
     "cordis.patch.yml",
     "README.md",

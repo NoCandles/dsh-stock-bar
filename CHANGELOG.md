@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.15.3（2026-12-14）
+
+- **修复：发布到 npm 的包里没有截图**（`package.json` 的 `files` 白名单缺 `assets/` 与 `screenshots.json`）。仓库里一直有 `screenshots.json` 和 4 张截图（行情条 / 持仓 / K 线 / AI 复盘，合计约 320 KB），但白名单只列了 `lib`、`locale`、`icon.svg`、`cordis.patch.yml`、两个 README 和 LICENSE，所以 1.15.2 及更早的包打出来只有 14 个文件 —— 截图清单在包里、图片不在，插件市场装下来截图位是空的。现在白名单补上这两项，`npm pack` 实测 19 个文件（14 + 4 张图 + `screenshots.json`）。只改打包配置，代码与自检数字均不变。
+
 ## 1.15.2（2026-12-14）
 
 - **新增：AI 的量化意见可以回放了**（`vetoReasons`）。以前 AI 只能给「否决 sh513050」这种光秃秃的代码，隔天再看根本想不起为什么；现在意见里带理由（≤40 字，落盘截到 80），`POST /quant/advice` 提示词也改成对象格式，`normalizeOverlay` 两种写法都收，理由只用于回放、不参与打分。
