@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { marketStatus } from '../lib/index.js';
+import { fetchOrderBookTencent, fetchKlineTencent, normalizeSymbol } from '../lib/providers.js';
 
 import { fileURLToPath } from 'node:url';
 
@@ -52,11 +53,15 @@ function note(msg) {
 /**
  * 分时点数下界：整场 240 点（9:30–11:30 + 13:00–15:00），但盘中只走到当前那一分钟。
  * 把 240 写死会在盘中必然失败（2026-12-10 10:55 实测 85 点 = 开盘 85 分钟的正确数据）。
+ *
+ * 集合竞价（9:15–9:30）单独一档：那时还没有「成交分钟」，上游只回 0~3 个点，
+ * 按 240 去比等于每天开盘前跑一次就报错（2026-12-11 09:24 实测）。
  */
 function expectedTrendPoints(now = new Date()) {
   const st = marketStatus(now);
   const m = /^(\d{2}):(\d{2})$/.exec(String(st.shanghai || ''));
   const cur = m ? Number(m[1]) * 60 + Number(m[2]) : 0;
+  if (st.session === 'auction' || st.session === 'preopen') return { min: 0, max: 3 };
   if (st.session === 'morning') return Math.max(1, Math.min(120, cur - 570 + 1));
   if (st.session === 'lunch') return 120;
   if (st.session === 'afternoon') return Math.min(240, 120 + Math.max(1, cur - 780 + 1));
@@ -312,8 +317,15 @@ section('GET /trends（新增：分时）');
     check('ok:true', t.ok === true, t.error);
     check('带 prevClose（分时图的中轴）', t.prevClose > 0, t.prevClose);
     const expPts = expectedTrendPoints();
-    check(`带 points（应约 ${expPts} 点）`, Array.isArray(t.points) && Math.abs(t.points.length - expPts) <= 3,
-      { got: t.points && t.points.length, expect: expPts });
+    if (typeof expPts === 'object') {
+      // 集合竞价：上游只会有极少数点，判「不多不少」而不是「等于整场」
+      check('带 points（集合竞价阶段应只有 0~3 点）',
+        Array.isArray(t.points) && t.points.length >= expPts.min && t.points.length <= expPts.max,
+        { got: t.points && t.points.length, expect: expPts });
+    } else {
+      check(`带 points（应约 ${expPts} 点）`, Array.isArray(t.points) && Math.abs(t.points.length - expPts) <= 3,
+        { got: t.points && t.points.length, expect: expPts });
+    }
     const p = (t.points || [])[0];
     check('每个点有 time/price/high/low/volume/avg', !!(p && p.time && p.price != null && p.high != null && p.low != null && p.volume != null && p.avg != null), p);
     check('points 价格区间合理（不跟 prevClose 差 10 倍以上）',
@@ -334,10 +346,24 @@ section('GET /orderbook（新增：五档）');
   check('ok:true', b.ok === true, b.error);
   check('买卖各 5 档', (b.bids || []).length === 5 && (b.asks || []).length === 5,
     { bids: (b.bids || []).length, asks: (b.asks || []).length });
-  check('asks[0] 是卖1（最低卖价）', (b.asks || [])[0] && b.asks[0].price <= b.asks[4].price, b.asks && b.asks.map((x) => x.price));
-  check('bids[0] 是买1（最高买价）', (b.bids || [])[0] && b.bids[0].price >= b.bids[4].price, b.bids && b.bids.map((x) => x.price));
-  check('卖1 不低于现价', (b.asks || [])[0] && b.asks[0].price >= b.price, { ask1: b.asks && b.asks[0] && b.asks[0].price, price: b.price });
-  check('买1 不高于现价', (b.bids || [])[0] && b.bids[0].price <= b.price, { bid1: b.bids && b.bids[0] && b.bids[0].price, price: b.price });
+  /* 集合竞价只有第 1 档有价（其余是 0 → null），所以排序校验要先滤掉空档，
+     否则每天 9:15–9:30 跑一次就报错，看着像插件坏了。 */
+  const pricedAsks = (b.asks || []).filter((x) => x.price != null);
+  const pricedBids = (b.bids || []).filter((x) => x.price != null);
+  check('asks[0] 是卖1（最低卖价）', pricedAsks.length > 0
+    && pricedAsks.every((a, i) => i === 0 || a.price >= pricedAsks[i - 1].price),
+    b.asks && b.asks.map((x) => x.price));
+  check('bids[0] 是买1（最高买价）', pricedBids.length > 0
+    && pricedBids.every((x, i) => i === 0 || x.price <= pricedBids[i - 1].price),
+    b.bids && b.bids.map((x) => x.price));
+  /* 现价与盘口是两个时刻的快照（盘口刷新慢半拍），盘中现价跳一格就会让
+     「卖1 必须 >= 现价」失败一次。这里只判量级不判严格夹逼：差 1% 以内算同步，
+     真错（比如把毫元当元、盘口档位反了）会差几个百分点。 */
+  const near = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= Math.max(0.005, b * 0.01);
+  check('卖1 与现价同档（差 1% 以内）', (b.asks || [])[0] && near(b.asks[0].price, b.price),
+    { ask1: b.asks && b.asks[0] && b.asks[0].price, price: b.price });
+  check('买1 与现价同档（差 1% 以内）', (b.bids || [])[0] && near(b.bids[0].price, b.price),
+    { bid1: b.bids && b.bids[0] && b.bids[0].price, price: b.price });
   check('带委比与买卖量', b.commissionRatio != null && b.bidVolume > 0 && b.askVolume > 0,
     { ratio: b.commissionRatio, bid: b.bidVolume, ask: b.askVolume });
   // 委比是百分数，定义上只能在 ±100% 之间；超出说明算错了（客户端也别再乘 100）
@@ -347,6 +373,39 @@ section('GET /orderbook（新增：五档）');
     { ratio: b.commissionRatio, want: ((b.bidVolume - b.askVolume) / (b.bidVolume + b.askVolume)) * 100 });
   const idx = await call('/api/stock-bar/orderbook?symbol=sh000001');
   check('指数没有盘口时返回结构化错误而不是 500', idx.status === 200 && idx.json.ok === false, idx.json.error);
+
+  /* 主源被风控时是直接断连（UND_ERR_SOCKET），不是 HTTP 错误——
+     2026-12-11 实测东财 push2 会整段拒连，那时五档必须还能从腾讯拿到，
+     否则「盘口」这一块在断连的时间段里等于消失。这里直接打备源本身。 */
+  const tq = await fetchOrderBookTencent(normalizeSymbol('sh600519'));
+  check('腾讯备源能返回五档', (tq.bids || []).length === 5 && (tq.asks || []).length === 5,
+    { bids: (tq.bids || []).length, asks: (tq.asks || []).length });
+  check('腾讯备源标了 provider=tencent', tq.provider === 'tencent', tq.provider);
+  check('腾讯备源带现价与委差', typeof tq.price === 'number' && typeof tq.commissionDiff === 'number', tq.price);
+  check('腾讯备源卖价递增 / 买价递减',
+    tq.asks.every((a, i) => i === 0 || a.price == null || tq.asks[i - 1].price == null || a.price >= tq.asks[i - 1].price)
+    && tq.bids.every((b, i) => i === 0 || b.price == null || tq.bids[i - 1].price == null || b.price <= tq.bids[i - 1].price),
+    { bids: tq.bids.map((x) => x.price), asks: tq.asks.map((x) => x.price) });
+  // 指数在腾讯也没有盘口：备源必须自己抛错，不能返回一堆 0
+  let tqIdxErr = null;
+  await fetchOrderBookTencent(normalizeSymbol('sh000001')).catch((e) => { tqIdxErr = e.message; });
+  check('腾讯备源对指数抛「没有盘口」', !!tqIdxErr && /没有五档盘口/.test(tqIdxErr), tqIdxErr);
+
+  /* 腾讯 K 线镜像池：2026-12-11 web.ifzq.gtimg.cn 的 fqkline/get 被腾讯 WAF 拦成 501，
+     换到 proxy.finance.qq.com/ifzqgtimg 才通。这条断言直接打备源本身，
+     否则一旦「东财也掐、腾讯域名又换」，我们只会看到 K 线整块消失而不知道是哪一层。 */
+  const kx = await fetchKlineTencent(normalizeSymbol('sh515050'), 'day', 'pre', 30);
+  check('腾讯备源日 K（ETF）', kx.provider === 'tencent' && kx.candles.length === 30, { n: kx.candles.length, p: kx.provider });
+  check('腾讯备源日 K 带日期与四价',
+    kx.candles.every((c) => /^\d{4}-\d{2}-\d{2}/.test(c.date) && c.open > 0 && c.close > 0 && c.high >= c.low),
+    kx.candles.at(-1));
+  const kxIdx = await fetchKlineTencent(normalizeSymbol('sh000001'), 'day', 'none', 20);
+  check('腾讯备源日 K（指数，无复权）', kxIdx.candles.length === 20, kxIdx.candles.length);
+  const kxW = await fetchKlineTencent(normalizeSymbol('sh600519'), 'week', 'pre', 20);
+  check('腾讯备源周 K', kxW.candles.length === 20, kxW.candles.length);
+  const kxM = await fetchKlineTencent(normalizeSymbol('sh600519'), '5m', 'none', 48);
+  check('腾讯备源 5 分钟 K（时间戳带 HH:MM）',
+    kxM.candles.length > 0 && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(kxM.candles.at(-1).date), kxM.candles.at(-1));
 }
 
 /* ------------------------------------------------------------------
@@ -657,6 +716,75 @@ section('GET /quant/state + POST /quant/backtest（量化四层）');
       bt.json.trades && bt.json.trades.length);
   }
   await post('/api/stock-bar/items/remove', { symbol: 'sh515050' });
+}
+
+section('唯一下单引擎 + AI 意见（走真 HTTP）');
+{
+  /* 这三条是 12-10 那次事故的护栏，必须走真链路验：
+     AI 自动交易 + 策略规则 + 量化 三个都开着，AI 一天 8 笔把额度吃满，
+     量化只能 0 笔成交。现在只允许一个引擎下单，AI 降级成顾问。 */
+  const sim = await call('/api/stock-bar/sim/state');
+  check('/sim/state -> 200', sim.status === 200, sim.status);
+  check('/sim/state 带 simEngine（客户端单选按钮靠它回填）',
+    !!(sim.json && typeof sim.json.simEngine === 'string'), sim.json && sim.json.simEngine);
+  check('默认引擎是量化', sim.json && sim.json.simEngine === 'quant', sim.json && sim.json.simEngine);
+  check('/sim/state 带 engineLabel（界面要显示中文名）',
+    !!(sim.json && sim.json.engineLabel && typeof sim.json.engineLabel.quant === 'string'),
+    sim.json && sim.json.engineLabel);
+
+  /* 切换引擎：合法值落盘、非法值被拒且不改原值 */
+  const toRule = await post('/api/stock-bar/sim/engine', { engine: 'rule' });
+  check('POST /sim/engine {rule} -> ok', toRule.json && toRule.json.ok === true, toRule.json);
+  const afterRule = await call('/api/stock-bar/sim/state');
+  check('切到 rule 后回读一致', afterRule.json && afterRule.json.simEngine === 'rule',
+    afterRule.json && afterRule.json.simEngine);
+
+  const bad = await post('/api/stock-bar/sim/engine', { engine: 'xxx' });
+  check('非法引擎被拒（200 + ok:false）', bad.status === 200 && bad.json && bad.json.ok === false,
+    { status: bad.status, ok: bad.json && bad.json.ok });
+  check('拒绝原因写明取值范围', /quant|rule|ai/.test(String(bad.json && bad.json.error)),
+    bad.json && bad.json.error);
+  const afterBad = await call('/api/stock-bar/sim/state');
+  check('非法请求不改原值', afterBad.json && afterBad.json.simEngine === 'rule',
+    afterBad.json && afterBad.json.simEngine);
+
+  const back = await post('/api/stock-bar/sim/engine', { engine: 'quant' });
+  check('切回 quant', back.json && back.json.ok === true, back.json);
+
+  /* overlay：写入 / 读回 / 清除。AI 只能按 0.8~1.2 调权、最多否 2 只。
+     normalizeOverlay 会整份按 day 判新鲜：day 不是今天就全清空，
+     所以这里必须传今天的 YYYYMMDD，否则验出来的是「过期模板」而不是夹取逻辑。 */
+  const todayKey = (() => {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
+  })();
+  const ov = await post('/api/stock-bar/quant/overlay', {
+    overlay: { enabled: true, day: todayKey, weightBias: { trend: 9, lowVola: 0.1 }, veto: ['a', 'b', 'c'] },
+  });
+  check('POST /quant/overlay -> ok', ov.json && ov.json.ok === true, ov.json);
+  check('越界乘数被夹到 1.2 / 0.8',
+    ov.json && ov.json.overlay && ov.json.overlay.weightBias.trend === 1.2
+      && ov.json.overlay.weightBias.lowVola === 0.8, ov.json && ov.json.overlay);
+  check('否决名单最多留 2 只',
+    ov.json && ov.json.overlay && ov.json.overlay.veto.length === 2, ov.json && ov.json.overlay.veto);
+  check('落盘的 overlay 能在 /quant/state 读到',
+    (await call('/api/stock-bar/quant/state')).json.simQuant.overlay.enabled === true, null);
+
+  const cleared = await post('/api/stock-bar/quant/overlay', { clear: true });
+  check('清空 overlay -> enabled:false', cleared.json && cleared.json.overlay
+    && cleared.json.overlay.enabled === false, cleared.json && cleared.json.overlay);
+
+  /* GET 打 overlay 不再是「写接口被拒」：现在它是读接口（当前 overlay / 决策回放）。 */
+  const getOv = await call('/api/stock-bar/quant/overlay');
+  check('GET /quant/overlay 读回当前 overlay（清空后 enabled:false）',
+    getOv.status === 200 && getOv.json && getOv.json.ok === true
+      && getOv.json.overlay && getOv.json.overlay.enabled === false,
+    { s: getOv.status, body: getOv.json });
+  const hist = await call('/api/stock-bar/quant/overlay?history=1');
+  check('GET /quant/overlay?history=1 回数组（没跑过量化就是空）',
+    hist.status === 200 && hist.json && hist.json.ok === true && Array.isArray(hist.json.history),
+    { s: hist.status, ok: hist.json && hist.json.ok });
 }
 
 section('错误路径：一律 200 + ok:false，不 4xx/5xx');

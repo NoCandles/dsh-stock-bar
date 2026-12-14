@@ -69,10 +69,22 @@ function makeCtx() {
       ctx.effects.push({ label, disposer });
       return disposer;
     },
+    /** 假 tools 服务：只记注册进来的工具定义，用来断言 P1-5 的三个 agent 工具 */
+    tools: {
+      registered: [],
+      register(def) {
+        if (ctx.tools.registered.some((d) => d.name === def.name)) throw new Error(`重复工具: ${def.name}`);
+        ctx.tools.registered.push(def);
+        return () => {
+          ctx.tools.registered = ctx.tools.registered.filter((d) => d !== def);
+        };
+      },
+    },
     /** 惰性读取可选服务：宿主挂没挂 llm 都要能跑 */
     get(name) {
       if (name === 'llm') return ctx.llm || undefined;
       if (name === 'agentDefaultModel') return ctx.defaultModel || undefined;
+      if (name === 'tools') return ctx.tools;
       return undefined;
     },
     webServer: {
@@ -116,13 +128,14 @@ function makeFakeLlm({ chunks, listModelsThrows = false } = {}) {
   };
 }
 
-function makeReq(method, url, body) {
+function makeReq(method, url, body, headers) {
   const chunks = [];
   if (body !== undefined && body !== null) chunks.push(Buffer.from(JSON.stringify(body)));
   const listeners = {};
   return {
     method,
     url,
+    headers: headers || {},
     on(evt, fn) { (listeners[evt] || (listeners[evt] = [])).push(fn); },
     emit(evt, ...args) { for (const fn of listeners[evt] || []) fn(...args); },
     async *[Symbol.asyncIterator]() {
@@ -166,11 +179,11 @@ function ndjson(raw) {
 }
 
 /** 通过注册表派发一次请求 */
-async function call(ctx, pathWithQuery, { method = 'GET', body } = {}) {
+async function call(ctx, pathWithQuery, { method = 'GET', body, headers } = {}) {
   const pathname = pathWithQuery.split('?')[0];
   const route = ctx.routes.get(ROUTE_PREFIX + pathname);
   if (!route) throw new Error(`路由未注册: ${ROUTE_PREFIX}${pathname}`);
-  const req = makeReq(method, ROUTE_PREFIX + pathWithQuery, body);
+  const req = makeReq(method, ROUTE_PREFIX + pathWithQuery, body, headers);
   const res = makeRes();
   await route.handler(req, res);
   let json = null;
@@ -196,11 +209,13 @@ section('路由注册');
 const ROUTE_LIST = [
   '/state', '/kline', '/trends', '/orderbook', '/search', '/trades', '/health',
   '/items/save', '/items/remove', '/items/reorder', '/settings/save',
+  '/examples',
   '/trades/save', '/trades/remove', '/trades/clear', '/trades/apply',
   '/alerts/save', '/alerts/remove', '/alerts/ack', '/alerts/history', '/alerts/history/clear',
   '/equity', '/equity/clear',
   '/sim/state', '/sim/save', '/sim/remove', '/sim/clear', '/sim/decisions/clear', '/sim/auto',
-  '/quant/state', '/quant/backtest',
+  '/sim/engine',
+  '/quant/state', '/quant/backtest', '/quant/review', '/quant/overlay', '/quant/advice',
   '/calendar',
   '/ai/models', '/ai/analyze', '/ai/portfolio',
   '/ai/history', '/ai/history/get', '/ai/history/remove', '/ai/history/clear', '/ai/chat', '/ai/verdict', '/ai/plan',
@@ -211,9 +226,34 @@ for (const p of ROUTE_LIST) {
 }
 check('全部为 exact 路由', [...ctx.routes.values()].every((r) => r.kind === 'exact'));
 check('每条路由都有 handler', [...ctx.routes.values()].every((r) => typeof r.handler === 'function'));
-check('ctx.effect 被用于注册（可随插件 fiber 卸载）', ctx.effects.length === ROUTE_LIST.length + 1, ctx.effects.map((e) => e.label));
+// 路由 + 自动跟踪定时器 + 3 个 agent 工具，全部走 ctx.effect，卸载时一起收掉
+check('ctx.effect 被用于注册（可随插件 fiber 卸载）', ctx.effects.length === ROUTE_LIST.length + 1 + 3, ctx.effects.map((e) => e.label));
 check('自动跟踪的定时器挂在 ctx.effect 上（卸载会被清掉）',
   ctx.effects.some((e) => /auto|autoTrack|setInterval/i.test(String(e.label || ''))), ctx.effects.map((e) => e.label));
+
+section('同源校验（写接口不许被别的网页跨源调用）');
+{
+  const host = { host: '127.0.0.1:63829' };
+  /* 放行路径用 /health 探针（只读，不改任何状态），避免污染后面的「首启种入 3 条指数」断言 */
+  const same = await call(ctx, '/health', { method: 'POST', headers: { ...host, origin: 'http://127.0.0.1:63829' } });
+  check('同源 POST 放行', same.status === 200, same.status);
+
+  const cross = await call(ctx, '/items/save', { method: 'POST', body: { code: '600519' }, headers: { ...host, origin: 'http://evil.example.com' } });
+  check('跨源 POST 被 403 拒绝', cross.status === 403 && cross.json && cross.json.ok === false, cross.json);
+  check('拒绝理由写明来源', /跨源|Origin/.test(String(cross.json && cross.json.error || '')), cross.json && cross.json.error);
+
+  const nullOrigin = await call(ctx, '/trades/apply', { method: 'POST', body: {}, headers: { ...host, origin: 'null' } });
+  check('Origin: null（sandbox iframe / file://）被拒绝', nullOrigin.status === 403, nullOrigin.status);
+
+  const siteCross = await call(ctx, '/sim/auto', { method: 'POST', body: {}, headers: { ...host, 'sec-fetch-site': 'cross-site' } });
+  check('Sec-Fetch-Site: cross-site 即使没 Origin 也拒绝', siteCross.status === 403, siteCross.status);
+
+  const noHead = await call(ctx, '/health', { method: 'POST' });
+  check('不带来源头的调用（curl / 自检脚本）放行', noHead.status === 200, noHead.status);
+
+  const localhost = await call(ctx, '/health', { method: 'POST', headers: { host: 'localhost:63829', origin: 'http://127.0.0.1:63829' } });
+  check('localhost 与 127.0.0.1 互认', localhost.status === 200, localhost.status);
+}
 
 section('交易时段判断');
 const ms = marketStatus();
@@ -234,15 +274,33 @@ check('shanghai 形如 HH:MM', /^\d{2}:\d{2}$/.test(ms.shanghai), ms.shanghai);
  * 但盘中只走到当前那一分钟。把 240 写死会在盘中必然失败
  * （2026-12-10 10:55 实测 85 点，正是"开盘 85 分钟"的正确数据，不是缺陷）。
  * 这里按当前时段算出"本该有多少点"，容差 3 分钟（上游偶尔慢一拍）。
+ *
+ * 开盘前（集合竞价 9:15–9:30 / 即将开盘 9:25 后）上游只回 0~3 个点：
+ * 那时还没有成交分钟，按 240 比等于每天开盘前跑一次就报错
+ * （2026-12-11 09:25 实测 session='preopen'，返回对象表示区间）。
  */
 function expectedTrendPoints(now = new Date()) {
   const st = marketStatus(now);
   const m = /^(\d{2}):(\d{2})$/.exec(String(st.shanghai || ''));
   const cur = m ? Number(m[1]) * 60 + Number(m[2]) : 0;
+  if (st.session === 'auction' || st.session === 'preopen') return { min: 0, max: 3 };
   if (st.session === 'morning') return Math.max(1, Math.min(120, cur - 570 + 1));
   if (st.session === 'lunch') return 120;
   if (st.session === 'afternoon') return Math.min(240, 120 + Math.max(1, cur - 780 + 1));
   return 240; // 已收盘 / 周末：最近一场是完整的 240 点
+}
+
+/** 把 expectedTrendPoints 的两种返回（数字 / 区间）统一成「判定」 */
+function trendPointsOk(pts, exp) {
+  const n = Array.isArray(pts) ? pts.length : Number(pts);
+  if (!Number.isFinite(n)) return false;
+  if (typeof exp === 'object') return n >= exp.min && n <= exp.max;
+  return Math.abs(n - exp) <= 3;
+}
+
+/** 给断言用的人话文案 */
+function trendPointsText(exp) {
+  return typeof exp === 'object' ? `${exp.min}~${exp.max} 点` : `${exp} 点`;
 }
 
 section('GET /health');
@@ -262,7 +320,8 @@ section('GET /health');
     check('K线源可用', r.json.klineOk === true);
     check('分时源可用', r.json.trendOk === true, r.json.trendPoints);
     const expPtsH = expectedTrendPoints();
-    check(`health 分时探针点数贴合时段（应 ${expPtsH} 点）`, Math.abs(r.json.trendPoints - expPtsH) <= 3, { got: r.json.trendPoints, expect: expPtsH, session: ms.session });
+    check(`health 分时探针点数贴合时段（应 ${trendPointsText(expPtsH)}，当前 ${ms.session}）`,
+      trendPointsOk(r.json.trendPoints, expPtsH), { got: r.json.trendPoints, expect: expPtsH, session: ms.session });
     check('盘口源可用（探测标的为指数时应为 false 但不报错）', typeof r.json.bookOk === 'boolean', r.json.bookLevels);
     check('盘口探针选的不是指数', !/^sh000001$/.test(r.json.bookSymbol) || r.json.bookOk === false, r.json.bookSymbol);
     check('行情带 provider 标记', !!r.json.sample && !!r.json.sample.provider, r.json.sample);
@@ -395,12 +454,16 @@ if (!OFFLINE) {
   section('GET /search');
   {
     const r = await call(ctx, '/search?q=' + encodeURIComponent('贵州茅台'));
-    check('搜索返回命中', r.json.ok === true && r.json.hits.length > 0, r.json);
-    check('命中带 secid', !!(r.json.hits[0] || {}).secid, r.json.hits[0]);
+    // 失败时 hits 可能是 undefined，先兜成空数组再断言——
+    // 否则「接口挂了」会变成「脚本自己崩掉」，跑自检的人看到的是堆栈而不是失败清单
+    const hits = Array.isArray(r.json && r.json.hits) ? r.json.hits : [];
+    check('搜索返回命中', r.json.ok === true && hits.length > 0, r.json);
+    check('命中带 secid', !!(hits[0] || {}).secid, hits[0]);
     const r2 = await call(ctx, '/search?q=gzmt');
-    check('拼音搜索可用', r2.json.hits.length > 0 && r2.json.hits[0].code === '600519', r2.json.hits[0]);
+    const hits2 = Array.isArray(r2.json && r2.json.hits) ? r2.json.hits : [];
+    check('拼音搜索可用', hits2.length > 0 && hits2[0].code === '600519', hits2[0]);
     const r3 = await call(ctx, '/search?q=');
-    check('空查询返回空数组', r3.json.ok === true && r3.json.hits.length === 0);
+    check('空查询返回空数组', r3.json.ok === true && Array.isArray(r3.json.hits) && r3.json.hits.length === 0);
     const r4 = await call(ctx, '/search?q=' + encodeURIComponent('这个股票不存在zzz'));
     check('无结果不抛错', r4.json.ok === true && Array.isArray(r4.json.hits));
   }
@@ -583,7 +646,8 @@ if (!OFFLINE) {
   check('分时返回 points 数组', tPts.length > 0, tPts.length);
   if (tPts.length) {
     const expPts = expectedTrendPoints();
-    check(`分时点数贴合当前时段（应 ${expPts} 点）`, Math.abs(tPts.length - expPts) <= 3, { got: tPts.length, expect: expPts, session: ms.session });
+    check(`分时点数贴合当前时段（应 ${trendPointsText(expPts)}，当前 ${ms.session}）`,
+      trendPointsOk(tPts, expPts), { got: tPts.length, expect: expPts, session: ms.session });
     const pts = tPts;
     check('分时点带 time/price/avg', pts.every((p) => p.time && typeof p.price === 'number'), pts[0]);
     check('分时时间为 HH:MM 升序', pts.every((p, i) => i === 0 || p.time >= pts[i - 1].time), `${pts[0].time}..${pts[pts.length - 1].time}`);
@@ -602,10 +666,17 @@ if (!OFFLINE) {
   if (ob.json.ok) {
     const { bids, asks, price } = ob.json;
     check('盘口 5 档买卖', bids.length === 5 && asks.length === 5, `${bids.length}/${asks.length}`);
-    check('卖价递增（卖5→卖1）', asks.every((a, i) => i === 0 || a.price >= asks[i - 1].price), asks.map((a) => a.price));
-    check('买价递减（买1→买5）', bids.every((b, i) => i === 0 || b.price <= bids[i - 1].price), bids.map((b) => b.price));
+    /* 集合竞价只有第 1 档有价，其余是 0 → null：排序校验要先滤掉空档 */
+    const pAsks = asks.filter((a) => a.price != null);
+    const pBids = bids.filter((b) => b.price != null);
+    check('卖价递增（卖5→卖1）', pAsks.length > 0 && pAsks.every((a, i) => i === 0 || a.price >= pAsks[i - 1].price), asks.map((a) => a.price));
+    check('买价递减（买1→买5）', pBids.length > 0 && pBids.every((b, i) => i === 0 || b.price <= pBids[i - 1].price), bids.map((b) => b.price));
     check('卖1 >= 现价 >= 买1', asks[0].price >= price - 1e-6 && bids[0].price <= price + 1e-6, `${bids[0].price} / ${price} / ${asks[0].price}`);
-    check('每档带价格与手数', asks.every((a) => typeof a.price === 'number' && typeof a.volume === 'number'), asks[0]);
+    /* 收盘/集合竞价后盘口只留第 1 档、其余 price 与 volume 同为 null：
+       要求「要么两者都是数字，要么两者都是 null」，并至少留一档真实数据。 */
+    const levelOk = (l) => (typeof l.price === 'number' && typeof l.volume === 'number') || (l.price == null && l.volume == null);
+    check('每档价格与手数要么都给、要么都空', asks.every(levelOk) && bids.every(levelOk), asks);
+    check('盘口至少留下第 1 档', typeof asks[0].price === 'number' || typeof bids[0].price === 'number', `${bids[0].price}/${asks[0].price}`);
     check('委差 = 买量 - 卖量', Math.abs(ob.json.commissionDiff - (ob.json.bidVolume - ob.json.askVolume)) < 1e-6, ob.json.commissionDiff);
   }
   const obIdx = await call(ctx, '/orderbook?symbol=sh000001');
@@ -1732,6 +1803,104 @@ section('AI 价位自动落预警：买入侧档位（v6 补仓/加仓）');
   check('卖出侧档位话术不变', !!aSup && /放量跌破减半/.test(aSup.advice || '') && aSup.op === '<=', aSup && aSup.advice);
   check('补仓档用回补话术（缩量企稳，不是跌破减半）', !!aBack && /缩量企稳再补/.test(aBack.advice || '') && aBack.op === '<=', aBack && aBack.advice);
   check('加仓档用突破话术且方向朝上', !!aAdd && /放量突破再加/.test(aAdd.advice || '') && aAdd.op === '>=', aAdd && aAdd.advice);
+}
+
+section('POST /examples —— 一键补齐示例自选');
+{
+  const before = (await call(ctx, '/health')).json.itemCount;
+  const r = await call(ctx, '/examples', { method: 'POST' });
+  check('补齐接口返回 ok', r.json.ok === true, r.json);
+  check('只补缺的那几只（指数已存在，不该重复加）',
+    Array.isArray(r.json.added) && r.json.added.every((s) => /^sh510300$|^sh518880$|^sh513100$/.test(s)), r.json.added);
+  check('补进去的是 3 只 ETF', r.json.added.length === 3, r.json.added);
+  const nowCount = (r.json.state && Array.isArray(r.json.state.items)) ? r.json.state.items.length : null;
+  check('自选数从 3 涨到 6', nowCount === before + 3, { before, now: nowCount });
+  const again = await call(ctx, '/examples', { method: 'POST' });
+  check('重复点不会重复加（幂等）', again.json.ok === true && again.json.added.length === 0, again.json.added);
+  const disk = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+  check('落盘里有三只 ETF 且不是指数', ['sh510300', 'sh518880', 'sh513100']
+    .every((s) => (disk.items || []).some((i) => i.symbol === s && i.index !== true)),
+    (disk.items || []).map((i) => i.symbol));
+  const getOnly = await call(ctx, '/examples');
+  check('GET 不允许（只接受 POST）', getOnly.json.ok === false, getOnly.json);
+}
+
+section('agent 工具（P1-5：让对话里直接问行情/持仓/预警）');
+{
+  const defs = ctx.tools.registered || [];
+  const names = defs.map((d) => d.name);
+  check('注册了三个工具', defs.length === 3, names);
+  check('工具名符合 stock_* 约定',
+    ['stock_quotes', 'stock_portfolio', 'stock_alerts'].every((n) => names.includes(n)), names);
+  check('没有占用宿主保留名 run_code', !names.includes('run_code'), names);
+  check('每个工具都有 object 参数表', defs.every((d) => d.parameters && d.parameters.type === 'object'),
+    defs.map((d) => (d.parameters || {}).type));
+  check('每个工具都有 output.schema 和 render',
+    defs.every((d) => d.output && d.output.schema && typeof d.output.render === 'function'),
+    defs.map((d) => !!(d.output && d.output.schema)));
+  check('描述写给模型看（不是空串）', defs.every((d) => typeof d.description === 'string' && d.description.length > 20),
+    defs.map((d) => (d.description || '').length));
+  const quotes = defs.find((d) => d.name === 'stock_quotes');
+  const render = quotes.output.render({}, { text: '第一行\n第二行' });
+  check('render 输出单个 text block', Array.isArray(render) && render.length === 1 && render[0].type === 'text', render);
+  check('render 保留换行', render[0].text === '第一行\n第二行', render[0].text);
+  const emptyRender = quotes.output.render({}, { text: '' });
+  check('空结果有兜底文案', emptyRender[0].text === '（没有数据）', emptyRender[0].text);
+
+  const alerts = defs.find((d) => d.name === 'stock_alerts');
+  const alertsOut = await alerts.execute({});
+  check('stock_alerts 能真跑（不联网）', alertsOut.ok === true && typeof alertsOut.text === 'string', alertsOut);
+  check('stock_alerts 文本里有预警概况', alertsOut.text.includes('预警'), alertsOut.text);
+  check('limit 超界被夹到 50', (await alerts.execute({ limit: 999 })).ok === true);
+
+  if (!OFFLINE) {
+    const q = await quotes.execute({ symbols: ['sh600519'] });
+    check('stock_quotes 能查到指定标的', q.ok === true && q.text.includes('sh600519'), q.text);
+    const all = await quotes.execute({});
+    check('stock_quotes 不传代码时读整个清单', all.ok === true && all.text.includes('市场'), all.text);
+    const pf = await defs.find((d) => d.name === 'stock_portfolio').execute({});
+    check('stock_portfolio 能跑通', pf.ok === true && typeof pf.text === 'string', pf.text);
+  }
+}
+
+section('量化复盘（P1-6：否决理由可回放 / 次日三指标）');
+{
+  const dk = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10).replace(/-/g, '');
+  const before = await call(ctx, '/quant/overlay');
+  check('GET /quant/overlay 能读当前意见', before.json.ok === true && before.json.overlay
+    && typeof before.json.overlay === 'object', before.json);
+
+  const saved = await call(ctx, '/quant/overlay', {
+    method: 'POST',
+    body: {
+      overlay: {
+        enabled: true,
+        day: dk,
+        weightBias: { trend: 1.15 },
+        veto: [{ symbol: 'sh600519', reason: '日线破位' }, 'sz000001'],
+        note: '这轮排名尾部太弱',
+      },
+    },
+  });
+  check('POST /quant/overlay 保存成功', saved.json.ok === true && saved.json.overlay.enabled === true, saved.json);
+  check('否决理由被原样存下（回放靠它）',
+    saved.json.overlay.vetoReasons.length === 1
+    && saved.json.overlay.vetoReasons[0].symbol === 'sh600519'
+    && saved.json.overlay.vetoReasons[0].reason === '日线破位', saved.json.overlay.vetoReasons);
+  check('老格式字符串否决也一起收', saved.json.overlay.veto.join(',') === 'sh600519,sz000001', saved.json.overlay.veto);
+  check('权重乘数被夹在 0.8~1.2', saved.json.overlay.weightBias.trend === 1.15, saved.json.overlay.weightBias);
+
+  const hist = await call(ctx, '/quant/overlay?history=1');
+  check('GET ?history=1 返回可回放的数组', hist.json.ok === true && Array.isArray(hist.json.history), hist.json);
+
+  const reviewEmpty = await call(ctx, '/quant/review');
+  check('没有样本时 /quant/review 明确说原因（不报假数字）',
+    reviewEmpty.json.ok === false && /复盘|样本/.test(String(reviewEmpty.json.error || '')), reviewEmpty.json);
+
+  const cleared = await call(ctx, '/quant/overlay', { method: 'POST', body: { clear: true } });
+  check('清除后 overlay 关闭且否决清空',
+    cleared.json.ok === true && cleared.json.overlay.enabled === false
+    && cleared.json.overlay.veto.length === 0 && cleared.json.overlay.vetoReasons.length === 0, cleared.json.overlay);
 }
 
 section('卸载');

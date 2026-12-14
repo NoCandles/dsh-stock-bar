@@ -7,6 +7,15 @@
 
 A stock ticker strip pinned to the top of the DSH window: quotes, holdings, charts, AI review.
 
+<p align="center">
+  <img src="assets/screenshot-bar.png" alt="Top ticker strip" width="49%">
+  <img src="assets/screenshot-portfolio.png" alt="Holdings panel" width="49%">
+</p>
+<p align="center">
+  <img src="assets/screenshot-kline.png" alt="Candles and sub-pane" width="49%">
+  <img src="assets/screenshot-ai.png" alt="AI review" width="49%">
+</p>
+
 ## Features
 
 - **Four-layer quant (ranked selection)** — tick "enable" on the paper-trading page and a "quant" block appears: ① **Signal**: eight factors (trend / MA alignment / 5-day move / 20-day move / volume ratio / distance from the 20-day high / RSI fit / low volatility) are **cross-sectionally ranked into percentiles** first, then blended by weight into a 0–100 score; only the top K above the minimum score get bought, and a holding is only replaced once it falls out of the hold buffer or below the exit score; ② **Portfolio**: target weights by score with per-symbol and total-exposure caps, rebalanced only every N trading days (so it does not churn commissions daily); ③ **Risk**: stop-loss and trailing stop checked daily, while drawdown circuit-breaker / trades-per-day / cash floor decide "can I buy anything today" (a breaker day sells but does not buy), stop-loss exempt from the minimum holding days; ④ **Execution**: target weights vs current holdings produce concrete share counts (board lots, commissions, minimum trade size), and the same parameters can be **backtested** on historical daily candles (total return / CAGR / max drawdown / Sharpe / volatility / win rate / final equity), so a parameter change can be validated immediately. **The quant layer only produces a plan and never places an order** — real fills still go through the paper-trading path
@@ -51,21 +60,21 @@ A "股票" tab also appears in the right sidebar (same components as the top str
 ## Self-checks
 
 ```bash
-node scripts/verify.mjs           # host, 378 assertions offline / 507 online
-node scripts/verify-client.mjs    # client rendering, 1038 assertions
-node scripts/verify-live.mjs      # real HTTP end-to-end, 212 assertions
+node scripts/verify.mjs           # host, 417 assertions offline / 550 online
+node scripts/verify-client.mjs    # client rendering, 1127 assertions
+node scripts/verify-live.mjs      # real HTTP end-to-end, 239 assertions
 node scripts/verify-analysis.mjs  # AI data pack, 187 assertions
-node scripts/verify-quant.mjs     # quant kernel (pure functions, offline), 144 assertions
+node scripts/verify-quant.mjs     # quant kernel (pure functions, offline), 225 assertions
 ```
 
-2088 assertions in total (`verify.mjs` counted online at 507; `--offline` makes it 1959); none of them need DSH or any API key.
+2328 assertions in total (`verify.mjs` counted online at 550; `--offline` makes it 2195); none of them need DSH or any API key.
 
 ## Notes
 
 - Quotes come from public Eastmoney and Tencent endpoints — **not investment advice**; the plugin does not trade
 - The strip lives inside the DSH window; it is not a desktop-wide always-on-top overlay
 - The expanded strip is a self-sizing floating card that lets clicks through its empty background; collapse it with "—" and click the pill to expand again (no hover-to-expand, which used to make the UI vanish as soon as the mouse moved)
-- Editing `lib/client.js` needs a page refresh; editing `lib/index.js` (host) needs a DSH restart
+- The client half lives in `src/client/*.js` (12 parts): edit there, run `node scripts/build-client.mjs` to assemble `lib/client.js`, then refresh the page. `lib/client.js` is generated — don't edit it. Editing `lib/index.js` (host) needs a DSH restart
 
 Routes, internals and known limitations: [docs/notes.md](docs/notes.md) (Chinese). Changelog: [CHANGELOG.md](CHANGELOG.md).
 

@@ -1,5 +1,20 @@
 # 更新日志
 
+## 1.15.2（2026-12-14）
+
+- **新增：AI 的量化意见可以回放了**（`vetoReasons`）。以前 AI 只能给「否决 sh513050」这种光秃秃的代码，隔天再看根本想不起为什么；现在意见里带理由（≤40 字，落盘截到 80），`POST /quant/advice` 提示词也改成对象格式，`normalizeOverlay` 两种写法都收，理由只用于回放、不参与打分。
+- **新增：当日决策落盘 `quantLog`**。跑到 `planOrders` 之后，A 股代码 + 名字 + 分数 + 现价 + 目标权重 + 否决理由整条记下来（只在 overlay 启用时记，内容没变不写盘，最多留 30 天），复盘才有原料。
+- **新增：`GET /quant/overlay` 变成读接口**（原来 GET 直接被拒）：无参回当前生效的那份，`?history=1` 回决策历史。
+- **新增：`GET /quant/review` 次日复盘三指标**——胜率（选中的票几成次日收涨）、相对沪深300超额、分档单调性（按分数分 5 档看高档是否真的更赚）＋分数名次与收益名次的斯皮尔曼相关。样本不足 5 只不给分档、不足 3 只不给相关，全 pending 时明确报「样本还没走到次日」。客户端模拟盘「AI 决策」里多一块「次日复盘」：`决策回放` 看当时选了什么、否决了谁、为什么；`算三指标` 出结论。
+- **新增：3 个只读 agent tool**——`stock_quote`（按代码/名称现取行情）、`stock_portfolio`（持仓与盈亏）、`stock_alerts`（预警与最近触发）。拿得到 `tools` 服务就直接注册，拿不到就等它挂上再注册，卸载时随 fiber 一起回收；取不到就静默降级，不影响行情条。
+- **新增：`POST /examples` 一键补齐示例自选**（沪深300 / 黄金 / 纳指三只 ETF，幂等，已存在的不重复加），空态里点一下就有东西可看。
+- **新增：写接口同源校验**——带 `Origin` 的请求必须与 `Host` 同源，`Sec-Fetch-Site: cross-site` 与 `Origin: null` 一律拒，不带 `Origin` 的本机调用（curl、自检脚本）放行。
+- **新增：行情轮询失败退避**——连续失败第 3 次起 2x→4x→8x（60 秒封顶），成功一次立刻回到原频率，网络抖动不再每 5 秒撞一次。
+- **修复：`normalizeOverlay` 在 `day` 为空时把 `enabled` 算成 `''`**（`fresh` 拿到的是空字符串而不是布尔），前端 `enabled === false` 判不出来。归一化结果现在一定是真布尔。
+- **修复：美股规范符号被二次拆前缀**——`us105.AAPL` 会变成 `105.105.AAPL` 导致刷新后取不到价；`AAPL` 经搜索也能解析到 `us105.AAPL`。搜索响应顺带剥了 JSONP 壳（东财偶发回 `jQuery3510...({...})`，裸 `JSON.parse` 会把搜索整块打死）。
+- **重构：客户端半边拆成 12 个片段**（`src/client/*.js`，按 head / dock / css / format / hooks / kline / views / sim / tabs / ai / ticker / apply 切），`node scripts/build-client.mjs` 按序拼回 `lib/client.js`（`--check` 只校对不写盘，生成物首行有「别直接改这里」的提示），新增 `npm run build` / `npm run check:client` / `npm test`。**没用 esbuild**：包是零依赖的，片段本就是同一个 `factory` 作用域按行切下来的，拼接即等价——切分前后产物除 banner 外逐字节一致，1127 条客户端断言复跑全绿。
+- 自查：`verify.mjs` **550**（离线 `--offline` **417**）、`verify-client` **1127**、`verify-live` **239**、`verify-analysis` **187**、`verify-quant` **225**，合计 **2328** 条。README 中英双语的断言数同步回写，并补上四张截图引用（`assets/screenshot-*.png`）。
+
 ## 1.15.1（2026-12-10）
 
 - **修复：量化面板展开因子明细后，数值列显示原始浮点、整行撑出侧栏卡片**（用户反馈带图：「这块怎么这样显示的」）。根因是宿主 `scoreUniverse` 把 `parts[k].value` 原样透传（`round` 只用在 `rank`/`contrib`/`score` 上），于是界面上出现 `1.20847916525` / `97.86519036515` / `-4.8780487804878` 这种十几位的数，66px 的数值列根本收不住。现在客户端新增 `fmtFactorValue(v, unit)` 按单位定性取舍——`分`（0~100 的分数）只留整数、`倍`留两位、`%` 两位带符号，未知单位兜底两位；数值列再加 `white-space:nowrap` + `overflow:hidden` + `text-overflow:ellipsis` 兜底，任何脏数据都不会把行撑宽。

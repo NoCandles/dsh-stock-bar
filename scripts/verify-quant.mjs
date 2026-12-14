@@ -12,8 +12,10 @@
 import {
   clamp, percentileRanks, smaAt, rsiAt, atrPctAt,
   factorsAt, scoreUniverse, describeScore, FACTOR_DEFS, DEFAULT_WEIGHTS, MIN_BARS,
-  DEFAULT_QUANT_CFG, normalizeCfg,
-  riskState, checkBuy, targetWeights, exitSignal, planOrders,
+  DEFAULT_QUANT_CFG, normalizeCfg, DEFAULT_UNIVERSE,
+  riskState, checkBuy, targetWeights, targetWeightsDetail, exitSignal, planOrders,
+  etfTag, pickRandomUniverse, ETF_TAG,
+  normalizeOverlay, reviewMetrics,
   backtest,
 } from '../lib/quant.js';
 
@@ -165,6 +167,27 @@ section('① 信号层：scoreUniverse（横截面排序）');
   const nv = scoreUniverse([{ symbol: 'NV', candles: noVol }], DEFAULT_WEIGHTS);
   check('缺量能因子仍能出分（该因子按不参与）', nv.length === 1 && Number.isFinite(nv[0].score), nv[0] && nv[0].score);
 
+  /* 回归：缺因子的票不该被系统性压分。
+     四只票价格走势完全相同（所有价格类因子的百分位都是 0.5），只有一只没有成交量。
+     归一化分母必须用「该标的实际算得出来的因子权重之和」，
+     这样缺量那只仍然得 50 分；若分母用全部启用因子权重，缺掉的量比权重会按 0 分计入，分数被压低。 */
+  const flat = makeCandles(40, 100, 1);
+  const flatNoVol = flat.map((c) => ({ ...c, volume: null }));
+  const nvRows = [
+    { symbol: 'A', name: 'A', candles: flat },
+    { symbol: 'B', name: 'B', candles: flat },
+    { symbol: 'C', name: 'C', candles: flat },
+    { symbol: 'NV', name: 'NV', candles: flatNoVol },
+  ];
+  const nvScore = scoreUniverse(nvRows, DEFAULT_WEIGHTS);
+  const nvBy = Object.fromEntries(nvScore.map((x) => [x.symbol, x.score]));
+  check(
+    '缺量能的票与同走势的票同分（分母用已参与因子权重）',
+    Math.abs(nvBy.NV - nvBy.A) < 0.05,
+    nvBy,
+  );
+  check('缺量能的票分数不被压低（≈50 分）', nvBy.NV >= 49.9 && nvBy.NV <= 50.1, nvBy);
+
   check('空候选池返回空数组', scoreUniverse([], DEFAULT_WEIGHTS).length === 0);
   check('describeScore 写人话', /趋势|5日|20日|低波动|多头排列/.test(describeScore(s[0])));
 }
@@ -266,7 +289,15 @@ section('② 组合层：targetWeights（买谁、买多少）');
   ];
   const w = targetWeights(scored, DEFAULT_QUANT_CFG);
   check('只取 topK=3 只', w.length === 3 && !w.some((x) => x.symbol === 'D'));
-  check('分数高者权重更大', w[0].weight > w[1].weight && w[1].weight > w[2].weight);
+  // 注意：单票上限是硬顶。当目标仓位够高、前两名都撞到 25% 时，两名会「一样大」——
+  // 这不是 bug，而是「宁可相等也不越过单票上限」。所以这里只能要求单调不减，
+  // 严格递减要在单票上限不生效的参数下单独验（见下面 strict 那段）。
+  check('分数高者拿得不比低分少', w[0].weight >= w[1].weight && w[1].weight >= w[2].weight,
+    w.map((x) => x.weight));
+  const strict = targetWeights(scored, { ...DEFAULT_QUANT_CFG, maxSinglePct: 60 });
+  check('单票上限不生效时严格按分数递减',
+    strict[0].weight > strict[1].weight && strict[1].weight > strict[2].weight,
+    strict.map((x) => x.weight));
   check('总权重不超过总仓上限 80%', w.reduce((a, x) => a + x.weight, 0) <= 80.0001);
   check('单票不超过 25%', w.every((x) => x.weight <= 25.0001));
   check('权重带价格（下单要算股数）', w.every((x) => near(x.price, scored.find((s) => s.symbol === x.symbol).close)));
@@ -283,6 +314,24 @@ section('② 组合层：targetWeights（买谁、买多少）');
   check('削顶后总权重仍接近满仓（额度没蒸发）',
     tight.reduce((a, x) => a + x.weight, 0) > 20, tight.map((x) => x.weight));
   check('削顶后每只都不超上限', tight.every((x) => x.weight <= 10.0001));
+
+  /* 仓位额度要说清楚「是谁卡住的」：
+     topK=3 + 单票 25% 时最多只能铺到 75%，设 80% 是永远够不到的。
+     以前这里静默返回 75%，用户会以为「总仓位上限」这个参数没生效。 */
+  const full = targetWeightsDetail(
+    [{ symbol: 'A', score: 100, rank: 1, close: 10 },
+     { symbol: 'B', score: 99, rank: 2, close: 10 },
+     { symbol: 'C', score: 98, rank: 3, close: 10 }],
+    DEFAULT_QUANT_CFG,
+  );
+  check('满分级目标仓位报出真实目标值', full.investTargetPct > full.investedPct, full);
+  check('单票上限截断时要标记 binding=maxSinglePct', full.binding === 'maxSinglePct', full);
+  check('单票上限天花板 = topK × maxSinglePct', near(full.singleCapPct, 75), full.singleCapPct);
+  check('实际铺到的仓位与 targets 求和一致',
+    near(full.targets.reduce((a, x) => a + x.weight, 0), full.investedPct), full);
+
+  const roomy = targetWeightsDetail(scored, { ...DEFAULT_QUANT_CFG, maxSinglePct: 60 });
+  check('单票上限不构成约束时不报 binding', roomy.binding === null, roomy);
 }
 
 section('③ 风控层：exitSignal（什么时候卖）');
@@ -440,6 +489,40 @@ section('④ 执行层：backtest（不许有未来函数）');
   }
   const fr = backtest({ candlesBySym: flat, cfg: normalizeCfg({ minScore: 0 }), initialCash: 100000 });
   check('横盘不动时不做无意义换手（成交笔数很少）', fr.ok && fr.trades.length < 30, fr.trades && fr.trades.length);
+
+  /* 回归：现金地板必须跟用户设置走。
+     以前 lib/quant.js 里回测把 cashFloorPct 硬编码成 10，
+     用户在设置页改成 0 或 40，回测结果一个字都不变（三档收益完全相同）。 */
+  const wide = new Map();
+  for (let k = 0; k < 8; k++) wide.set(`W${k}`, makeCandles(70, 100, 0.8 + k * 0.15));
+  /* 要让地板真的绑定，目标仓位必须先超过「100% − 地板」：
+     2 只 × 单票上限 60% + investBaseFrac 1 → 首日目标约 58%，floor 50 才卡得住（可投只剩 5 万）。 */
+  const tight = { minScore: 0, investBaseFrac: 1, maxSinglePct: 60, topK: 2 };
+  const f0 = backtest({ candlesBySym: wide, cfg: normalizeCfg({ ...tight, cashFloorPct: 0 }), initialCash: 100000 });
+  const f50 = backtest({ candlesBySym: wide, cfg: normalizeCfg({ ...tight, cashFloorPct: 50 }), initialCash: 100000 });
+  check('现金地板 0 与 50 的回测结果必须不同（参数真的生效）',
+    f0.ok && f50.ok && f0.metrics.finalEquity !== f50.metrics.finalEquity,
+    { f0: f0.metrics.finalEquity, f50: f50.metrics.finalEquity });
+  check('现金地板越高、期末权益越低（留的现金不参与上涨）',
+    f50.metrics.finalEquity < f0.metrics.finalEquity,
+    { f0: f0.metrics.finalEquity, f50: f50.metrics.finalEquity });
+
+  /* 回归：回测必须建模单日买入笔数上限。
+     以前回测完全不限笔数，可以一天开无限笔，「把笔数调小」在回测里毫无反应。 */
+  const cap1 = backtest({
+    candlesBySym: wide,
+    cfg: normalizeCfg({ minScore: 0, maxBuysPerDay: 1, rebalanceBuys: 1 }),
+    initialCash: 100000,
+  });
+  const buyPerDay = new Map();
+  for (const t of cap1.trades) {
+    if (t.side !== 'buy') continue;
+    buyPerDay.set(t.date, (buyPerDay.get(t.date) || 0) + 1);
+  }
+  const maxPerDay = Math.max(0, ...buyPerDay.values());
+  check('单日买入上限 = 1 时回测一天最多买 1 笔', cap1.ok && maxPerDay <= 1, { maxPerDay });
+  check('被笔数上限挡掉时要有记录', cap1.ok && cap1.metrics.cappedBuys > 0, cap1.metrics && cap1.metrics.cappedBuys);
+  check('挡掉的明细带日期与标的', cap1.cappedBuys.every((x) => /^\d{4}-\d{2}-\d{2}$/.test(x.date) && !!x.symbol));
 }
 
 section('一致性：常量与默认值');
@@ -453,6 +536,168 @@ section('一致性：常量与默认值');
   check('默认参数允许调仓周期 5 个交易日', DEFAULT_QUANT_CFG.rebalanceEvery === 5);
   check('每个因子都有 label 与 unit（界面要显示）',
     Object.values(FACTOR_DEFS).every((d) => typeof d.label === 'string' && typeof d.unit === 'string'));
+}
+
+section('候选池：内置 DEFAULT_UNIVERSE');
+{
+  check('默认范围是「随机」（旧配置缺 scope 时按随机处理）', normalizeCfg({}).scope === 'random');
+  check('显式 watch 才会回到「只用自选」', normalizeCfg({ scope: 'watch' }).scope === 'watch');
+  // 老配置里 usePool:false 曾经表示「只用自选」，升级不该悄悄改掉用户原来的行为
+  check('旧配置 usePool:false 仍映射成 watch', normalizeCfg({ usePool: false }).scope === 'watch');
+  check('非法 scope 值回落成 random', normalizeCfg({ scope: '乱写' }).scope === 'random');
+  check('随机抽取只数夹在 3~40', normalizeCfg({ randomPick: 999 }).randomPick === 40
+    && normalizeCfg({ randomPick: 1 }).randomPick === 3);
+  check('同类去重默认开', normalizeCfg({}).dedupeTag === true);
+  check('内置池至少 20 只（少于 20 只百分位排名没有意义）', DEFAULT_UNIVERSE.length >= 20, DEFAULT_UNIVERSE.length);
+  check('内置池不超过池子上限 40 只', DEFAULT_UNIVERSE.length <= 40, DEFAULT_UNIVERSE.length);
+  check('内置池没有重复代码', new Set(DEFAULT_UNIVERSE).size === DEFAULT_UNIVERSE.length);
+  check('全是带市场前缀的合法代码', DEFAULT_UNIVERSE.every((s) => /^(sh|sz)\d{6}$/.test(s)));
+  // 名字写死在代码里会随基金改名过期，所以池子只存代码，名字由行情接口回填
+  check('池子里存的是代码不是中文名', DEFAULT_UNIVERSE.every((s) => typeof s === 'string'));
+  // 宽基 / 商品债 / 行业 三类都要有，否则相关性太高，分散是假的
+  const broad = ['sh510300', 'sh510500', 'sh510050', 'sz159915', 'sh512100', 'sh510880'];
+  const commodity = ['sh518880', 'sh511260', 'sh511380', 'sh513100', 'sh513500'];
+  const industry = ['sh512880', 'sh512800', 'sh512660', 'sh512170', 'sh512480', 'sh515220'];
+  check('覆盖宽基', broad.every((s) => DEFAULT_UNIVERSE.includes(s)));
+  check('覆盖商品 / 债券 / 海外', commodity.every((s) => DEFAULT_UNIVERSE.includes(s)));
+  check('覆盖行业', industry.every((s) => DEFAULT_UNIVERSE.includes(s)));
+  // 池子合并后不能超过 40（宿主 slice(0,40)），否则尾部会被静默截掉
+  check('内置池 + 常见自选仍在上限内', DEFAULT_UNIVERSE.length + 7 <= 40, DEFAULT_UNIVERSE.length + 7);
+}
+
+section('品类标签：同一底层资产只算一类');
+{
+  // 用户 2026-12-10 的原话：不能出现两只黄金 ETF
+  check('两只黄金 ETF 同标签', etfTag('sh518880', '黄金ETF华安') === etfTag('sh518660', '黄金ETF工银'));
+  check('黄金标签是「黄金」', etfTag('sh518880', '') === '黄金');
+  check('同类不同管理人也判得出（只有名字）', etfTag('sh999999', '黄金ETF工银') === '黄金');
+  check('医药 / 医疗 归一', etfTag('sz159929', '医药ETF') === etfTag('sh512170', '医疗ETF华宝'));
+  check('纳指 / 纳斯达克 归一', etfTag('sh999998', '纳斯达克ETF') === etfTag('sh513100', '纳指ETF'));
+  check('沪深300 与 中证500 不算同类', etfTag('sh510300', '') !== etfTag('sh510500', ''));
+  check('空名字不炸', etfTag('', '') === '');
+  check('内置池每只都有品类', DEFAULT_UNIVERSE.every((s) => etfTag(s, '') !== ''));
+  // 去重的前提是「不同品类的数量 ≥ topK 的上限」，否则 topK 会被品类卡死
+  const tags = new Set(DEFAULT_UNIVERSE.map((s) => etfTag(s, '')));
+  check('内置池的品类数不少于 15', tags.size >= 15, tags.size);
+
+  /* 真跑一遍 targetWeights：造 6 只票，其中 2 只黄金、2 只医疗，
+     topK=3 的正确结果是「3 个不同品类」，而不是「分数最高的 3 只」 */
+  const mk = (symbol, name, score) => ({ symbol, name, score, rank: 0, close: 1, tag: etfTag(symbol, name) });
+  const scored = [
+    mk('sh518880', '黄金ETF华安', 90),
+    mk('sh518660', '黄金ETF工银', 88),
+    mk('sh512170', '医疗ETF华宝', 86),
+    mk('sh512171', '医疗ETF易方达', 85),
+    mk('sh515050', '通信ETF华夏', 70),
+    mk('sh510300', '沪深300ETF华泰柏瑞', 60),
+  ];
+  const cfg = { topK: 3, minScore: 50, maxSinglePct: 100, maxInvestPct: 100, investBaseFrac: 1 };
+  const detail = targetWeightsDetail(scored, cfg);
+  const got = detail.targets.map((t) => t.symbol);
+  check('同类去重后目标里没有两只黄金', !(got.includes('sh518880') && got.includes('sh518660')), got.join(','));
+  check('同类去重后目标里没有两只医疗', !(got.includes('sh512170') && got.includes('sh512171')), got.join(','));
+  check('去重后仍凑满 topK=3 只', got.length === 3, got.join(','));
+  check('目标里品类两两不同', new Set(detail.targets.map((t) => t.tag)).size === detail.targets.length);
+  check('高分的那只黄金留下（先到先得按分数）', got.includes('sh518880'), got.join(','));
+  check('被挡掉的同类要报出来', detail.skipped.length === 2
+    && detail.skipped.every((x) => /同类/.test(x.why)), JSON.stringify(detail.skipped.map((x) => x.symbol)));
+  check('关掉去重就按纯分数取', targetWeights(scored, { ...cfg, dedupeTag: false }).length === 3
+    && targetWeights(scored, { ...cfg, dedupeTag: false }).some((t) => t.symbol === 'sh518660'));
+}
+
+section('AI overlay：否决理由可回放');
+{
+  const dk = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10).replace(/-/g, '');
+  const old = '20200101';
+  // 老格式（纯 symbol 数组）必须继续兼容：AI 老提示词还在吐这种
+const legacy = normalizeOverlay({ enabled: true, day: dk, veto: ['sh600519', 'sz000001', 'sh600000'] });
+  /* 真事故：day 为空时 fresh 被算成 ''，enabled 于是返回 ''（字符串假值），
+     前端 `enabled === false` 判不出来。归一化结果必须是真布尔。 */
+  const empty = normalizeOverlay(null);
+  check('空 overlay 的 enabled 是布尔 false（不是空字符串）',
+    empty.enabled === false && typeof empty.enabled === 'boolean', empty.enabled);
+  check('空 overlay 的 day 是空字符串', empty.day === '', empty.day);
+  check('字符串否决照样收', legacy.veto.length === 2, legacy.veto);
+  check('否决最多 2 只', legacy.veto.join(',') === 'sh600519,sz000001', legacy.veto);
+  check('没有理由时 vetoReasons 是空数组', Array.isArray(legacy.vetoReasons) && legacy.vetoReasons.length === 0);
+
+  // 新格式：对象带理由，复盘时要能原样读回来
+  const withReason = normalizeOverlay({
+    enabled: true, day: dk,
+    veto: [{ symbol: 'sh600519', reason: '日线破位' }, { symbol: 'sz000001', reason: '量能萎缩' }],
+  });
+  check('对象否决的 symbol 被提到 veto 里', withReason.veto.join(',') === 'sh600519,sz000001', withReason.veto);
+  check('理由按 symbol 记进 vetoReasons', withReason.vetoReasons.length === 2
+    && withReason.vetoReasons[0].symbol === 'sh600519' && withReason.vetoReasons[0].reason === '日线破位', withReason.vetoReasons);
+  check('重复的 symbol 只留一次', normalizeOverlay({ enabled: true, day: dk, veto: ['sh600519', 'sh600519'] }).veto.length === 1);
+  check('理由超过 80 字被截断',
+    normalizeOverlay({ enabled: true, day: dk, veto: [{ symbol: 'sh600519', reason: 'x'.repeat(200) }] }).vetoReasons[0].reason.length === 80);
+  check('空理由不进 vetoReasons',
+    normalizeOverlay({ enabled: true, day: dk, veto: [{ symbol: 'sh600519' }] }).vetoReasons.length === 0);
+  const expired = normalizeOverlay({ enabled: true, day: old, veto: [{ symbol: 'sh600519', reason: 'x' }] });
+  check('隔天的意见整份失效（理由也不留）', expired.enabled === false && expired.veto.length === 0 && expired.vetoReasons.length === 0);
+  check('坏输入不炸', normalizeOverlay(null).veto.length === 0 && normalizeOverlay({ veto: 'oops' }).vetoReasons.length === 0);
+}
+
+section('次日复盘三指标：reviewMetrics');
+{
+  /* 手算夹具：5 只票按分数降序，次日收益也降序 → 胜率 3/5、均收益 1.2%、
+     分档每档 1 只、单调成立、等级相关 +1 */
+  const rows = [
+    { symbol: 'a', score: 90, ret: 5 },
+    { symbol: 'b', score: 80, ret: 3 },
+    { symbol: 'c', score: 70, ret: 1 },
+    { symbol: 'd', score: 60, ret: -1 },
+    { symbol: 'e', score: 50, ret: -2 },
+  ];
+  const m = reviewMetrics(rows, 0.5);
+  check('样本数 5', m.count === 5, m.count);
+  check('胜率 60%（3 胜 2 负）', near(m.winRate, 60, 1e-9), m.winRate);
+  check('等权次日收益 1.2%', near(m.avgRet, 1.2, 1e-9), m.avgRet);
+  check('超额 = 1.2 − 0.5 = 0.7', near(m.excess, 0.7, 1e-9), m.excess);
+  check('分 5 档且每档 1 只', m.quintiles.length === 5 && m.quintiles.every((q) => q.count === 1), m.quintiles);
+  check('第 1 档均收益 5%', near(m.quintiles[0].avgRet, 5, 1e-9), m.quintiles[0]);
+  check('档均收益单调递减', m.monotonic === true);
+  check('等级相关 +1（分高=更赚）', near(m.rankCorr, 1, 1e-9), m.rankCorr);
+
+  // 收益反过来：分越高越亏 → 单调不成立、相关 −1
+  const inv = reviewMetrics(rows.map((r) => ({ ...r, ret: -r.ret })));
+  check('收益反向时单调不成立', inv.monotonic === false, inv.quintiles.map((q) => q.avgRet));
+  check('收益反向时等级相关 −1', near(inv.rankCorr, -1, 1e-9), inv.rankCorr);
+  check('没给基准时超额为 null', inv.excess === null && inv.benchmark === null);
+  check('收益反向时胜率 40%', near(inv.winRate, 40, 1e-9), inv.winRate);
+
+  // 边界：空样本 / 样本不足 5 只 / 缺 ret 的行 / 平局
+  const empty = reviewMetrics([]);
+  check('空样本给 0 条并说明原因', empty.count === 0 && empty.winRate === null && /没有/.test(empty.note), empty.note);
+  const few = reviewMetrics(rows.slice(0, 4));
+  check('不足 5 只不给分档（但胜率照算）', few.quintiles.length === 0 && few.monotonic === null && few.winRate === 75, few);
+  const dirty = reviewMetrics([...rows, { symbol: 'x', score: 10 }, { symbol: 'y', score: 5, ret: null }]);
+  check('缺 ret 的行被剔掉', dirty.count === 5, dirty.count);
+  const tied = reviewMetrics([
+    { symbol: 'a', score: 80, ret: 2 }, { symbol: 'b', score: 80, ret: 2 },
+    { symbol: 'c', score: 80, ret: 2 }, { symbol: 'd', score: 80, ret: 2 },
+    { symbol: 'e', score: 80, ret: 2 },
+  ]);
+  check('全同分同收益时相关给 0 或不给（不出现 NaN）', tied.rankCorr === 0 || tied.rankCorr === null, tied.rankCorr);
+  check('全同分时单调成立（相等也算非递增）', tied.monotonic === true, tied.quintiles.map((q) => q.avgRet));
+}
+
+section('随机范围：按日期种子抽池');
+{
+  const a = pickRandomUniverse(DEFAULT_UNIVERSE, 14, '20261210');
+  const b = pickRandomUniverse(DEFAULT_UNIVERSE, 14, '20261210');
+  const c = pickRandomUniverse(DEFAULT_UNIVERSE, 14, '20261211');
+  check('抽出来的是 14 只', a.length === 14, a.length);
+  check('同一天重算拿到同一批（排名才可比）', JSON.stringify(a) === JSON.stringify(b));
+  check('换一天会换一批', JSON.stringify(a) !== JSON.stringify(c), c.join(','));
+  check('抽出来的都在内置池里', a.every((s) => DEFAULT_UNIVERSE.includes(s)));
+  check('不重复', new Set(a).size === a.length);
+  check('超过池子大小时给全池', pickRandomUniverse(DEFAULT_UNIVERSE, 999, 'x').length === DEFAULT_UNIVERSE.length);
+  check('空池不炸', pickRandomUniverse([], 5, 'x').length === 0);
+  // 随机不是为了随机而随机：14 只里品类要够多，否则 topK 会被同质化品种占满
+  const uniq = new Set(a.map((s) => etfTag(s, ''))).size;
+  check('抽到 14 只里至少 10 个不同品类', uniq >= 10, uniq);
 }
 
 console.log(`\n==== 通过 ${pass} / 失败 ${fail} ====`);

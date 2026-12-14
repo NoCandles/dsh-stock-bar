@@ -1,7 +1,12 @@
 {
   "name": "dsh-stock-bar",
-  "version": "1.15.1",
+  "version": "1.15.2",
   "type": "module",
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check",
+    "test": "node scripts/build-client.mjs --check && node scripts/verify.mjs --offline && node scripts/verify-client.mjs && node scripts/verify-quant.mjs && node scripts/verify-analysis.mjs"
+  },
   "description": "顶部状态栏实时股票行情条：自选股、持仓成本、盈亏、K线图 · Always-on stock quotes strip at the top of the DSH window.",
   "meta": {
     "title": "顶部股票行情条",

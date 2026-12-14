@@ -374,8 +374,18 @@ const itemSaveLog = [];
 const simLog = [];
 /** AI 自动交易请求体（按到达顺序记录），供 /sim/auto 断言用 */
 const autoLog = [];
+/** 一键补齐示例的请求（按到达顺序记录），供「示例自选」按钮断言用 */
+const examplesLog = [];
 /** 回测请求体（按到达顺序记录），供 /quant/backtest 断言「参数确实传下去了」 */
 const QUANT_BT_LOG = [];
+/** 引擎切换请求体（按到达顺序记录），供「下单引擎单选」断言用 */
+const ENGINE_LOG = [];
+/** overlay 写入请求体，供「清除意见」断言用 */
+const OVERLAY_LOG = [];
+/** AI 意见请求次数，供「让 AI 给量化提意见」断言用 */
+const ADVICE_LOG = [];
+/** 次日复盘请求次数，供「算三指标」断言用 */
+const REVIEW_LOG = [];
 /** 回测故障注入：true 时 /quant/backtest 回 ok:false（测面板的错误展示与不崩） */
 let QUANT_BT_FAIL = false;
 /** 模拟盘可变状态：fakeFetch 里的 /sim/* 分支直接改它 */
@@ -386,6 +396,11 @@ const SIM_STATE = {
   simAutoTime: '15:05',
   simAutoTimes: '15:05',
   simCashFloorPct: 10,
+  /* 唯一下单引擎：宿主 /sim/state 一定会回它（默认 quant）。
+     真实事故：AI 一天 8 笔把额度吃满，量化只能 0 笔——所以这条必须能被测到。 */
+  simEngine: 'quant',
+  /* 量化设置：默认没开。宿主 /sim/state 会带 simQuant（含 lastRun） */
+  simQuant: { enabled: false, rebalanceEvery: 5, lastRun: '' },
   simStrategy: {
     enabled: false,
     rules: [{
@@ -440,12 +455,13 @@ const QUANT_CFG = {
   stopLossPct: -8, trailPct: 10, maxDrawdownPct: 12,
   rebalanceBand: 5, minTradeAmount: 2000, minHoldDays: 3,
   universe: [], feeBps: 2.5, minFee: 5, slipBps: 5, cashFloorPct: 10, lastRun: '',
+  scope: 'random', randomPick: 14, dedupeTag: true,
 };
 const QUANT_STATE = {
   ok: true,
   cfg: QUANT_CFG,
   simQuant: QUANT_CFG,
-  universe: { total: 6, used: 6, missing: [] },
+  universe: { total: 34, used: 34, missing: [], scope: 'random', poolSize: 31, poolPicked: 14 },
   scored: [
     { symbol: 'sh518880', name: '黄金ETF', rank: 1, score: 71.67, close: 7.701,
       factors: { trend: 1.17, maAlign: 2, mom5: 2.31, vol: 1.4, lowVola: 97.93 },
@@ -654,6 +670,8 @@ function fakeFetch(url, init = {}) {
       simAutoTimes: SIM_STATE.simAutoTimes,
       simCashFloorPct: SIM_STATE.simCashFloorPct,
       simStrategy: SIM_STATE.simStrategy,
+      simEngine: SIM_STATE.simEngine,
+      simQuant: SIM_STATE.simQuant,
       decisions: SIM_STATE.decisions,
       trades: SIM_STATE.trades.slice(0, 300), quotes: SIM_STATE.quotes };
   }
@@ -687,6 +705,51 @@ function fakeFetch(url, init = {}) {
   else if (u.includes('/sim/clear')) {
     SIM_STATE.trades = [];
     body = { ok: true, cleared: true };
+  }
+  else if (u.includes('/sim/engine')) {
+    let patch = {};
+    try { patch = JSON.parse(init.body || '{}'); } catch { /* 空补丁 */ }
+    ENGINE_LOG.push(patch);
+    SIM_STATE.simEngine = patch.engine;
+    body = { ok: true, simEngine: patch.engine, label: patch.engine };
+  }
+  else if (u.includes('/quant/overlay')) {
+    if (u.includes('history=1')) {
+      /* 决策回放：一条当天记录，带「为什么否决」的理由 */
+      body = { ok: true, history: [{
+        day: '20261210', at: Date.now() - 86400e3, note: '排序正常，低波动权重可以再加一点',
+        weightBias: { lowVola: 1.15 }, veto: ['sh513050'],
+        vetoReasons: [{ symbol: 'sh513050', reason: '中概溢价高' }],
+        picks: [{ symbol: 'sh518880', name: '黄金ETF', score: 71.67, close: 7.7, weight: 20 }],
+      }] };
+    } else {
+      let patch = {};
+      try { patch = JSON.parse(init.body || '{}'); } catch { /* 空补丁 */ }
+      OVERLAY_LOG.push(patch);
+      body = { ok: true, overlay: patch.clear ? null : patch.overlay };
+    }
+  }
+  else if (u.includes('/quant/review')) {
+    REVIEW_LOG.push(1);
+    body = {
+      ok: true, dayCount: 3, sampleCount: 11, pending: 1,
+      summary: {
+        count: 11, wins: 7, winRate: 63.6, avgRet: 0.42, benchmark: 0.1, excess: 0.32,
+        quintiles: [{ bucket: 1, count: 3, avgRet: 1.2 }, { bucket: 2, count: 2, avgRet: 0.6 },
+          { bucket: 3, count: 2, avgRet: 0.1 }, { bucket: 4, count: 2, avgRet: -0.2 },
+          { bucket: 5, count: 2, avgRet: -0.5 }],
+        monotonic: true, rankCorr: 0.72,
+      },
+      days: [],
+    };
+  }
+  else if (u.includes('/quant/advice')) {
+    ADVICE_LOG.push(1);
+    body = {
+      ok: true, provider: 'p', model: 'm',
+      advice: { comment: '排序正常，低波动权重可以再加一点', weightBias: { lowVola: 1.15 }, veto: ['sh513050'] },
+      overlay: { enabled: true, day: '20261210', weightBias: { lowVola: 1.15 }, veto: ['sh513050'], note: '排序正常，低波动权重可以再加一点' },
+    };
   }
   else if (u.includes('/quant/backtest')) {
     let patch = {};
@@ -801,6 +864,11 @@ function fakeFetch(url, init = {}) {
       }
     }
     body = { ok: true, item: it, state: STATE };
+  }
+  else if (u.includes('/examples')) {
+    // 宿主契约：POST /examples -> { ok:true, added:[symbol...], state }
+    examplesLog.push(1);
+    body = { ok: true, added: ['sh510300', 'sh518880', 'sh513100'], state: STATE };
   }
   else if (u.includes('/items/reorder')) {
     // 宿主契约：POST /items/reorder { order:[symbol,...] } -> { ok:true, state }
@@ -1224,6 +1292,93 @@ function findByClass(tree, cls) {
     return typeof c === 'string' && c.split(/\s+/).indexOf(cls) >= 0;
   });
 }
+
+/* ---------- 可选：把当前渲染树导成静态 HTML，用浏览器看真实排版 ----------
+   目的是在改版式时先看截图，而不是让用户来回开面板反馈。
+   只在设了 DST_DUMP_HTML 时写文件，否则完全不参与自检。 */
+const VOID_TAGS = new Set(['input', 'img', 'br', 'hr', 'col']);
+
+function htmlEscape(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function styleToText(st) {
+  if (!st) return '';
+  if (typeof st === 'string') return st;
+  return Object.keys(st).map((k) => {
+    const v = st[k];
+    if (v == null || v === '') return '';
+    const prop = k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+    return `${prop}:${v}`;
+  }).filter(Boolean).join(';');
+}
+
+function serializeSelect(p, kids) {
+  const opts = [];
+  const grab = (k) => {
+    if (!k) return;
+    if (Array.isArray(k)) { k.forEach(grab); return; }
+    if (k.comp) { grab(k.kids); return; }
+    if (k.tag === 'option') { opts.push(k); return; }
+    grab(k.kids);
+  };
+  grab(kids);
+  return opts.map((o) => {
+    const v = (o.props && o.props.value) || '';
+    const sel = (o.props && o.props.value === p.value) ? ' selected' : '';
+    return `<option value="${htmlEscape(v)}"${sel}>${htmlEscape(allText(o))}</option>`;
+  }).join('');
+}
+
+function serialize(n) {
+  if (n == null) return '';
+  if (Array.isArray(n)) return n.map(serialize).join('');
+  if (n.text != null) return htmlEscape(n.text);
+  if (n.comp) return serialize(n.kids);
+  if (!n.tag) return '';
+  const tag = String(n.tag).toLowerCase();
+  const p = n.props || {};
+  const attrs = [];
+  if (typeof p.className === 'string' && p.className) attrs.push(`class="${htmlEscape(p.className)}"`);
+  const st = styleToText(p.style);
+  if (st) attrs.push(`style="${htmlEscape(st)}"`);
+  if (p.title) attrs.push(`title="${htmlEscape(p.title)}"`);
+  if (p.id) attrs.push(`id="${htmlEscape(p.id)}"`);
+  if (VOID_TAGS.has(tag)) {
+    if (p.type) attrs.push(`type="${htmlEscape(p.type)}"`);
+    if (p.placeholder) attrs.push(`placeholder="${htmlEscape(p.placeholder)}"`);
+    if (p.value != null && p.value !== '') attrs.push(`value="${htmlEscape(p.value)}"`);
+    if (p.checked) attrs.push('checked');
+    if (p.disabled) attrs.push('disabled');
+    return `<${tag} ${attrs.join(' ')}>`;
+  }
+  if (tag === 'canvas') {
+    attrs.push('width="420" height="140"');
+    return `<canvas ${attrs.join(' ')}></canvas>`;
+  }
+  if (tag === 'details' && p.open) attrs.push('open');
+  const inner = tag === 'select' ? serializeSelect(p, n.kids) : serialize(n.kids);
+  return `<${tag} ${attrs.join(' ')}>${inner}</${tag}>`;
+}
+
+function dumpSimPanel(file) {
+  const css = styleTags.map((s) => s.textContent || '').join('\n');
+  const sim = findByClass(tree, 'dst-sim')[0];
+  if (!sim) return false;
+  const width = Number(process.env.DST_DUMP_W || 400);
+  const dark = process.env.DST_DUMP_DARK === '1';
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>模拟盘排版预览</title><style>${css}</style>
+<style>html,body{margin:0;padding:0;background:${dark ? '#111318' : '#eef0f3'};font:12px system-ui}
+.wrap{width:${width}px;background:${dark ? '#1b1d22' : '#fff'};padding:12px 12px 22px;min-height:100vh}
+</style></head><body${dark ? ' data-ds-dark-theme' : ''}><div class="dst-theme wrap">${serialize(sim)}</div>
+</body></html>`;
+  fs.writeFileSync(file, html, 'utf8');
+  return true;
+}
+
 
 async function flush(n = 6) {
   for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
@@ -1722,6 +1877,32 @@ function clickTitle(part) {
     .find((n) => String(n.props.title || '').includes(part));
   if (!b) return false;
   b.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  return true;
+}
+
+/** 设置弹窗节点（.dst-cfg）：三块引擎的参数都收在这里面 */
+function findCfgModal() {
+  return collect(tree).find((n) => String((n.props && n.props.className) || '')
+    .split(/\s+/).indexOf('dst-cfg') >= 0) || null;
+}
+
+/** 点某块引擎右上角的齿轮，打开它的设置弹窗；返回弹窗节点（找不到返回 null） */
+async function openCfg(name) {
+  const g = collect(tree).find((n) => n.tag === 'button'
+    && String(n.props.className || '').includes('dst-eng-cfg')
+    && String(n.props.title || '').indexOf(name) === 0);
+  if (!g) return null;
+  g.props.onClick({ stopPropagation() {} });
+  await settle(14);
+  return findCfgModal();
+}
+
+/** 关掉当前设置弹窗（点遮罩，等价于点空白处） */
+async function closeCfg() {
+  const s = findByClass(tree, 'dst-peek-scrim')[0];
+  if (!s) return false;
+  s.props.onClick({});
+  await settle(8);
   return true;
 }
 
@@ -3211,8 +3392,14 @@ section('交易流水');
   check('流水下拉留了手动输入口子', tsel && collect(tsel).some((n) => n.props.value === '__manual'), null);
 
   // 按标的分类：出现过多只标的时给筛选胶囊（全部 + 各标的）
+  /* 决策记录那张表里另有一组「通道」胶囊（量化/AI/规则），class 同为 dst-sf。
+     用 title 里的「通道」把它们排除，否则「3 个胶囊」这类数量断言会被互相污染。 */
   const sfBtns = () => collect(tree).filter((n) => n.tag === 'button'
-    && String(n.props.className || '').includes('dst-sf'));
+    && String(n.props.className || '').includes('dst-sf')
+    && !/通道/.test(String(n.props.title || '')));
+  const chBtns = () => collect(tree).filter((n) => n.tag === 'button'
+    && String(n.props.className || '').includes('dst-sf')
+    && /通道的决策/.test(String(n.props.title || '')));
   check('流水页出现标的筛选胶囊', sfBtns().length === 3, sfBtns().map((n) => allText(n.kids)));
   check('筛选行有「全部」', sfBtns().some((n) => allText(n.kids).includes('全部')));
   const paChip = sfBtns().find((n) => allText(n.kids).includes('平安银行'));
@@ -3246,6 +3433,53 @@ section('模拟盘（纸交易）');
   check('列出模拟持仓', /通信ETF华夏/.test(txt), null);
   check('持仓表有成本/现价列', /成本/.test(txt) && /现价/.test(txt), null);
 
+  /* 量化「到底有没有在跑」：底部只写「已启用」用户没法判断它是在干活还是在睡觉
+     （2026-12-11 用户：「只看得到开启了」）。状态条把四关摊开：开关 → 下单权 →
+     是否调仓日 → 成交时段，逐关说明它卡在哪。 */
+  {
+    const refreshSim = async () => {
+      const b = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+      if (b) { b.props.onClick({}); await settle(8); }
+    };
+    const runBar = () => findByClass(tree, 'dst-run')[0];
+    /* 量化已不再并排成一个可折叠块：参数收进它那块齿轮的弹窗 */
+    const qFold = () => collect(tree).find((n) => n.props && n.props.id === 'dst-quant-fold');
+    const qGear = () => collect(tree).find((n) => n.tag === 'button'
+      && String(n.props.className || '').includes('dst-eng-cfg')
+      && String(n.props.title || '').indexOf('量化') === 0);
+    const runTxt = () => (runBar() ? allText(runBar()) : '');
+    check('底部折叠区收成一张卡（dst-folds）', !!findByClass(tree, 'dst-folds')[0], null);
+    check('状态条已渲染', !!runBar(), null);
+    check('量化没开 → 状态条说「量化未启用」', /量化未启用/.test(runTxt()), runTxt());
+    const todayK = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10).replace(/-/g, '');
+    SIM_STATE.simQuant = { enabled: true, rebalanceEvery: 1, lastRun: todayK };
+    await refreshSim();
+    check('今天已调仓 → 「今天已调过仓」', /今天已调过仓/.test(runTxt()), runTxt());
+    check('量化不再并排成一个折叠块（参数收进齿轮弹窗）', !qFold(), null);
+    check('量化开着 → 那块齿轮亮起并写「自身已开启」',
+      !!qGear() && /dst-on/.test(String(qGear().props.className)) && /自身已开启/.test(String(qGear().props.title)),
+      qGear() && qGear().props.title);
+    SIM_STATE.simEngine = 'ai';
+    await refreshSim();
+    check('下单权在 AI → 明说「量化没在下单」',
+      /量化没在下单/.test(runTxt()) && /AI/.test(runTxt()), runTxt());
+    SIM_STATE.simEngine = 'quant';
+    SIM_STATE.simQuant = { enabled: true, rebalanceEvery: 5, lastRun: '20200101' };
+    await refreshSim();
+    check('过了调仓间隔 → 「今天调仓日，正在盯」', /调仓日/.test(runTxt()), runTxt());
+    const daysAgo = new Date(Date.now() + 8 * 3600e3 - 2 * 86400e3)
+      .toISOString().slice(0, 10).replace(/-/g, '');
+    SIM_STATE.simQuant = { enabled: true, rebalanceEvery: 5, lastRun: daysAgo };
+    await refreshSim();
+    check('没过调仓间隔 → 「今天不是调仓日」并说明止损照常盯',
+      /不是调仓日/.test(runTxt()) && /止损/.test(runTxt()), runTxt());
+    SIM_STATE.simQuant = { enabled: false, rebalanceEvery: 5, lastRun: '' };
+    await refreshSim();
+  }
+
+  /* 改版式时先自己看截图：把这一刻的模拟盘导成静态 HTML（不设环境变量就什么都不做） */
+  if (process.env.DST_DUMP_HTML) dumpSimPanel(process.env.DST_DUMP_HTML);
+
   /* 持仓表合计行：用户拿顶部「总盈亏」去减这张表永远差一截，因为逐行是浮动盈亏，
      总盈亏 = 浮动 + 已实现。合计行必须把「浮动合计」和「已实现」并列摆出来，
      且两者相加要等于顶部总盈亏（fixture：-3 + 113 = 110）。 */
@@ -3259,21 +3493,22 @@ section('模拟盘（纸交易）');
   check('合计行 = 各持仓合计盈亏之和 -50.00', /-50\.00/.test(footTxt), footTxt);
   check('合计行市值 = 各持仓市值之和', /4,020\.00/.test(footTxt), footTxt);
   check('合计行股数 = 各持仓股数之和', /6,000/.test(footTxt), footTxt);
-  /* 表格里逐行已经是「合计盈亏」，下面这一行只留结论（总盈亏 + 总收益率），
-     拆解（持仓浮动 / 已实现）收进 title——用户明确说「只看最后的结果」。 */
   const footRows = tfoot ? collect(tfoot).filter((n) => n.tag === 'tr') : [];
   check('合计区只有一行', footRows.length === 1, footRows.length);
   const sumCells = footRows[0] ? collect(footRows[0]).filter((n) => n.tag === 'td') : [];
   check('合计行只占表头那 7 列（不越界）', sumCells.length === 7, sumCells.length);
-  const sumEl = findByClass(tree, 'dst-sim-sum')[0];
-  check('持仓区有一行「总盈亏」小结', !!sumEl, null);
-  const eqTxt = sumEl ? allText(sumEl) : '';
-  check('小结只摆结论：总盈亏 +110.00 与收益率 +0.11%',
-    /\+\s?110\.00/.test(eqTxt) && /\+0\.11%/.test(eqTxt), eqTxt);
-  check('小结不再摆「= 持仓浮动 + 已实现」的算式（收进 title）',
-    !/持仓浮动|已实现/.test(eqTxt)
-      && /持仓浮动/.test(String((sumEl && sumEl.props && sumEl.props.title) || '')), eqTxt);
-  // 小结必须在 .dst-tscroll 外面，否则窄侧栏下又要横向拖着看
+  /* 顶部账户条是「总盈亏」的唯一出口：表格下面不再重复一行同样的数字。
+     拆解（持仓浮动 / 已实现）收进 title——要看的人悬停就有，不看的人不被两串数字打扰。 */
+  const heroEl = findByClass(tree, 'dst-hero')[0];
+  check('顶部账户条已渲染', !!heroEl, null);
+  const heroTxt = heroEl ? allText(heroEl) : '';
+  check('账户条给出总盈亏 +110.00 与收益率 +0.11%',
+    /\+\s?110\.00/.test(heroTxt) && /\+0\.11%/.test(heroTxt), heroTxt);
+  const heroTitle = collect(heroEl).map((n) => String((n.props || {}).title || '')).join(' | ');
+  check('账户条把「浮动 + 已实现」的拆解收进 title', /持仓浮动/.test(heroTitle), heroTitle);
+  check('表格下面不再重复一行「总盈亏」小结',
+    findByClass(tree, 'dst-sim-sum').length === 0, null);
+  // 账户条不在横向滚动容器里，否则窄侧栏下又要横向拖着看
   check('总盈亏不在横向滚动容器里（窄侧栏也读得到）',
     !findByClass(tree, 'dst-tscroll').some((t) => /总盈亏/.test(allText(t))),
     findByClass(tree, 'dst-tscroll').map((t) => allText(t).slice(0, 60)));
@@ -3291,7 +3526,7 @@ section('模拟盘（纸交易）');
     && String((n.props && n.props.className) || '').includes('dst-row-click'));
   check('持仓每行都可以点开', holdRows.length === SIM_STATE.account.positions.length, holdRows.length);
   check('默认不弹窗', findByClass(tree, 'dst-sp').length === 0, null);
-  check('持仓标题提示可以点', /点一行看收益/.test(allText(tree)), null);
+  check('持仓标题提示可以点', /点开看明细/.test(allText(tree)), null);
   /* 行里的「盈亏」直接就是合计（浮动 + 已实现），不再叠副行：
      用户要的是「一眼看到最后结果」，两行数字反而要多算一遍。 */
   const pnlCells = collect(holdRows[0]).filter((n) => n.tag === 'td');
@@ -3320,6 +3555,11 @@ section('模拟盘（纸交易）');
   check('弹窗里列这只票的成交流水', !!spTable, null);
   check('流水 = 表头 + 2 笔', spTable ? collect(spTable).filter((n) => n.tag === 'tr').length === 3 : false, null);
   check('流水带买入/卖出价', spTable ? /0\.670/.test(allText(spTable)) && /0\.700/.test(allText(spTable)) : false, null);
+  /* 用户 2026-12-11 明确要求：最近的排最上面（「应该是 12-10 在最前面」） */
+  const spRows = spTable ? collect(spTable).filter((n) => n.tag === 'tr').slice(1) : [];
+  check('弹窗流水按时间倒序：最近的一笔在最上面', spRows.length === 2
+    && /0\.700/.test(allText(spRows[0])) && /0\.670/.test(allText(spRows[1])),
+    spRows.map((r) => allText(r)).join(' | '));
   /* 弹窗定高：流水放在自己的滚动容器里，头/合计不动，笔数多了只滚这一块 */
   const spList = sp ? findByClass(sp, 'dst-sp-list')[0] : null;
   check('流水有独立的滚动容器 dst-sp-list', !!spList, null);
@@ -3407,6 +3647,84 @@ section('模拟盘（纸交易）');
   check('清空后提示无记录', /还没有模拟成交记录/.test(allText(tree)), null);
   check('说明强调不影响真实持仓', /不影响真实持仓/.test(allText(tree)), null);
 
+  /* 唯一下单引擎：默认是量化，所以「让 AI 跑一轮决策」不该出现——它得先被切成 AI。
+     这正是 12-10 那次「三个都下单、AI 抢走额度」之后要防住的回归。 */
+  const engBtns = () => collect(tree).filter((n) => n.tag === 'button'
+    && String(n.props.className || '').includes('dst-eng-b'));
+  check('有三个引擎按钮', engBtns().length === 3, engBtns().map((n) => allText(n)));
+  check('默认引擎是量化（按钮上带「当前」）',
+    engBtns().some((n) => allText(n).includes('量化') && allText(n).includes('当前')), null);
+  /* 三块引擎的参数都收进各自的齿轮弹窗：不点开齿轮，这些控件根本不在树上。
+     主界面剩下的只有「选哪个引擎」，不再并排三个「启用」让人以为能同时开。 */
+  const aiModal = await openCfg('AI');
+  check('点 AI 那块齿轮弹出设置弹窗', !!aiModal, null);
+  check('弹窗标题写明 AI 决策', !!aiModal && /AI 决策/.test(allText(aiModal)),
+    aiModal && allText(aiModal).slice(0, 80));
+  check('不是当前引擎时弹窗里直说「不是当前下单引擎」',
+    !!aiModal && /不是当前下单引擎/.test(allText(aiModal)), null);
+  check('有「让 AI 给量化提意见」按钮',
+    collect(tree).some((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 给量化提意见')), null);
+  check('非 AI 引擎时不出现「让 AI 跑一轮决策」',
+    !collect(tree).some((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 跑一轮决策')), null);
+  check('AI 卡片说明它已降级为分析工具', /已降级为分析工具/.test(allText(tree)), null);
+
+  /* AI → 量化提意见：只调权/否决，不落成交 */
+  const advBefore = ADVICE_LOG.length;
+  const advBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 给量化提意见'));
+  if (advBtn) { advBtn.props.onClick({}); await settle(10); }
+  check('点了会请求 /quant/advice', ADVICE_LOG.length === advBefore + 1, null);
+  check('意见落到设置里（poster weights 走 settings/save）',
+    !!(STATE.settings.simQuant && STATE.settings.simQuant.overlay
+      && STATE.settings.simQuant.overlay.enabled === true), STATE.settings.simQuant && STATE.settings.simQuant.overlay);
+  check('面板展示 AI 的意见', /AI 的量化意见/.test(allText(tree)), null);
+  check('意见里带否决名单', /sh513050/.test(allText(tree)), null);
+
+  /* 次日复盘（P1-6）：AI 的意见准不准要用数字回答，不能只看它说得多有道理。
+     三指标 = 胜率 / 相对沪深300超额 / 分档单调性；回放要能看见「为什么否决」。 */
+  {
+    check('有「次日复盘」这一块', /次日复盘/.test(allText(tree)), null);
+    const rvBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('算三指标'));
+    check('有「算三指标」按钮', !!rvBtn, null);
+    const rvBefore = REVIEW_LOG.length;
+    if (rvBtn) { rvBtn.props.onClick({}); await settle(10); }
+    check('点了会请求 /quant/review', REVIEW_LOG.length === rvBefore + 1, null);
+    const rtxt = allText(tree);
+    check('复盘写明几天几笔样本', /3 天 \/ 11 笔样本/.test(rtxt), null);
+    check('复盘给出胜率与分子分母', /胜率 63\.6%（7\/11）/.test(rtxt), rtxt.slice(0, 200));
+    check('复盘给出次日均收益', /次日等权均收益 \+0\.42%/.test(rtxt), null);
+    check('复盘给出相对沪深300超额', /相对沪深300 \+0\.32pp/.test(rtxt), null);
+    check('复盘给出分档单调性结论', /单调 ✓/.test(rtxt) && /名次相关 0\.72/.test(rtxt), null);
+    check('复盘写明口径（决策价→次日第一根收盘）', /之后第一根收盘/.test(rtxt), null);
+
+    const rpBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('决策回放'));
+    check('有「决策回放」按钮', !!rpBtn, null);
+    if (rpBtn) { rpBtn.props.onClick({}); await settle(10); }
+    const ptxt = allText(tree);
+    check('回放列出当天选了几只', /20261210：选 1 只/.test(ptxt), null);
+    check('回放带上当时的意见', /低波动权重可以再加一点/.test(ptxt), null);
+    check('回放把否决理由一起摊开', /sh513050（中概溢价高）/.test(ptxt), ptxt.slice(0, 300));
+  }
+
+  /* 关弹窗：主界面此时应该只剩引擎单选，不再铺着 AI 的那堆参数 */
+  check('点遮罩关掉设置弹窗', await closeCfg(), null);
+  check('关掉后弹窗消失', !findCfgModal(), null);
+  check('主界面不再常驻「AI 自动决策」这一段',
+    !/AI 自动决策/.test(allText(tree)), allText(tree).slice(0, 200));
+
+  /* 切引擎：点「AI 决策」→ POST /sim/engine 并重拉 /sim/state */
+  const engBefore = ENGINE_LOG.length;
+  const aiEngBtn = engBtns().find((n) => allText(n).includes('AI 决策'));
+  check('有 AI 决策引擎按钮', !!aiEngBtn, null);
+  if (aiEngBtn) { aiEngBtn.props.onClick({}); await settle(10); }
+  check('切换引擎请求 /sim/engine {engine:"ai"}',
+    ENGINE_LOG.length === engBefore + 1 && ENGINE_LOG[ENGINE_LOG.length - 1].engine === 'ai', ENGINE_LOG[ENGINE_LOG.length - 1]);
+  /* 已经成为当前引擎，重开它的齿轮弹窗：弹窗里该打上「当前下单引擎」并出现手动跑一轮 */
+  const aiModal2 = await openCfg('AI');
+  check('重开 AI 弹窗，标题打上「当前下单引擎」',
+    !!aiModal2 && /当前下单引擎/.test(allText(aiModal2)), aiModal2 && allText(aiModal2).slice(0, 80));
+  check('切到 AI 后出现「让 AI 跑一轮决策」',
+    collect(tree).some((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 跑一轮决策')), null);
+
   // AI 自动交易：开关 / 盘中轮询 / 固定时点 / 手动跑一轮 / 决策记录表
   const aiBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('让 AI 跑一轮决策'));
   check('有「让 AI 跑一轮决策」按钮', !!aiBtn);
@@ -3415,7 +3733,7 @@ section('模拟盘（纸交易）');
   check('有盘中轮询间隔输入', !!aiEvery && String(aiEvery.props.value) === '0', aiEvery && aiEvery.props.value);
   const aiTimes = collect(tree).find((n) => n.tag === 'input' && String(n.props.title || '').includes('固定决策时点'));
   check('有固定时点输入（默认 15:05）', !!aiTimes && aiTimes.props.value === '15:05', aiTimes && aiTimes.props.value);
-  check('决策记录表已渲染', /AI 决策记录/.test(allText(tree)) && /已成交/.test(allText(tree)), null);
+  check('决策记录表已渲染', /决策记录/.test(allText(tree)) && /已成交/.test(allText(tree)), null);
   check('决策记录行 title 带理由', collect(tree).some((n) => String((n.props && n.props.title) || '').includes('缩量回踩成本线')), null);
 
   /* 决策记录标的 → 点击弹 K 线弹窗（再点同一个关 / 点别的换 / ✕ 关闭） */
@@ -3424,7 +3742,11 @@ section('模拟盘（纸交易）');
   const link1 = peekLinks().find((n) => allText(n).includes('通信ETF华夏'));
   check('决策记录标的是可点链接', !!link1, null);
   if (link1) { link1.props.onClick({ stopPropagation() {} }); await settle(10); }
-  const peekOf = () => collect(tree).find((n) => String(n.props.className || '').includes('dst-peek') && !String(n.props.className || '').includes('scrim'));
+  /* 排除遮罩与引擎设置卡（后者也是 .dst-peek），只认 K 线小窗 */
+  const peekOf = () => collect(tree).find((n) => {
+    const c = String(n.props.className || '');
+    return c.includes('dst-peek') && !c.includes('scrim') && !c.includes('dst-cfg');
+  });
   check('点击标的弹出 K 线弹窗', !!peekOf(), null);
   check('弹窗拉了该标的的 /kline', fetchLog.filter((u) => u.includes('/kline')).length === klBefore + 1
     && fetchLog[fetchLog.length - 1].includes('symbol=sh515050'), fetchLog[fetchLog.length - 1]);
@@ -3460,6 +3782,15 @@ section('模拟盘（纸交易）');
   const aiTimes2 = collect(tree).find((n) => n.tag === 'input' && String(n.props.title || '').includes('固定决策时点'));
   check('间隔输入保存后显示新值 10（不弹回 0）', !!aiEvery2 && String(aiEvery2.props.value) === '10', aiEvery2 && aiEvery2.props.value);
   check('时点输入保存后显示新值 14:30（不弹回 15:05）', !!aiTimes2 && aiTimes2.props.value === '14:30', aiTimes2 && aiTimes2.props.value);
+
+  /* 换到「策略规则」那块齿轮：它的开关/规则/模板全在自己的弹窗里 */
+  check('关掉 AI 弹窗', await closeCfg() && !findCfgModal(), null);
+  const ruleModal = await openCfg('策略规则');
+  check('点策略规则那块齿轮弹出它自己的设置弹窗',
+    !!ruleModal && /策略规则/.test(allText(ruleModal)), ruleModal && allText(ruleModal).slice(0, 80));
+  check('规则弹窗里按引擎状态给出提示',
+    !!ruleModal && (/本地规则盯价/.test(allText(ruleModal)) || /不是当前下单引擎/.test(allText(ruleModal))),
+    ruleModal && allText(ruleModal).slice(0, 120));
 
   // 策略自动交易：开关 / 添加规则 / 规则行控件
   check('有策略交易开关', collect(tree).some((n) => n.tag === 'input' && n.props.title === '策略交易开关'));
@@ -3510,6 +3841,11 @@ section('模拟盘（纸交易）');
   check('死叉减半规则的比例是 50', pctInputs.some((n) => String(n.props.value) === '50'), pctInputs.map((n) => n.props.value));
   check('买入比例标题写明「占总资产」', pctInputs.some((n) => /占总资产/.test(String(n.props.title || ''))), null);
 
+  /* 现金地板与手动跑一轮都是「AI 决策」那块齿轮里的参数：先关规则弹窗，回 AI 弹窗 */
+  check('关掉规则弹窗', await closeCfg() && !findCfgModal(), null);
+  const aiModal3 = await openCfg('AI');
+  check('回 AI 弹窗继续测现金地板与手动跑一轮', !!aiModal3, aiModal3 && allText(aiModal3).slice(0, 60));
+
   /* 现金地板：代码级兜底（提示词里的「留 10% 现金」模型会当没看见） */
   const floorInput = collect(tree).find((n) => n.tag === 'input' && /现金地板/.test(String(n.props.title || '')));
   check('有现金地板输入框（默认 10）', !!floorInput && String(floorInput.props.value) === '10', floorInput && floorInput.props.value);
@@ -3526,6 +3862,10 @@ section('模拟盘（纸交易）');
   check('手动决策请求 /sim/auto', fetchLog.filter((u) => u.includes('/sim/auto')).length === autoBefore + 1, null);
   check('决策完成后给出提示', /AI 决策完成：1 笔成交 \/ 2 条决策/.test(allText(tree)), allText(tree).slice(0, 200));
 
+  /* 关掉 AI 弹窗：后面测的成交/决策表都在主界面上 */
+  check('测完关掉 AI 弹窗', await closeCfg() && !findCfgModal(), null);
+  check('关掉弹窗主界面仍完整（引擎单选还在）', engBtns().length >= 3, engBtns().map((n) => allText(n).trim()));
+
   /* 标的筛选 pill：成交表与决策表共用（用户问「为什么上下都展示买卖数据」→ 加一键只看一只票） */
   SIM_STATE.trades.unshift(
     { id: 'sfA', symbol: 'sh515050', name: '通信ETF华夏', side: 'buy', price: 0.605, shares: 2000, fee: 5, date: '2026-11-28', at: 3 },
@@ -3535,8 +3875,12 @@ section('模拟盘（纸交易）');
     const refBtn = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
     if (refBtn) { refBtn.props.onClick({}); await settle(8); }
     const sfBtns = () => collect(tree).filter((n) => n.tag === 'button'
-      && String(n.props.className || '').includes('dst-sf'));
-    check('成交表与决策表同时渲染（成交行可见）', /AI 决策记录/.test(allText(tree)) && /2026-11-28/.test(allText(tree)), null);
+      && String(n.props.className || '').includes('dst-sf')
+      && !/通道/.test(String(n.props.title || '')));
+    const chBtns = () => collect(tree).filter((n) => n.tag === 'button'
+      && String(n.props.className || '').includes('dst-sf')
+      && /通道的决策/.test(String(n.props.title || '')));
+    check('成交表与决策表同时渲染（成交行可见）', /决策记录/.test(allText(tree)) && /2026-11-28/.test(allText(tree)), null);
     check('表头说明各自职责', /成交的一句话理由已写进上方流水「理由」列/.test(allText(tree)), null);
     /* 成交流水的「理由」列：新成交带 note；老流水没 note 时按决策记录反查同笔已成交决策 */
     check('流水表头有理由列', collect(tree).some((n) => n.tag === 'th' && allText(n.kids).trim() === '理由'), null);
@@ -3569,10 +3913,90 @@ section('模拟盘（纸交易）');
       const refW2 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
       if (refW2) { refW2.props.onClick({}); await settle(8); }
     }
+    /* 通道列：新记录看 engine，老记录只能从 note 前缀 / trigger 倒推 */
+    {
+      const refresh = async () => {
+        const b = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
+        if (b) { b.props.onClick({}); await settle(8); }
+      };
+      /* 只认 class 里正好有 dst-ch 这个 token：行情条的 dst-chg / dst-chg-up 也算「包含 dst-ch」 */
+      const chSpans = () => collect(tree).filter((n) => n.tag === 'span'
+        && String(n.props.className || '').split(/\s+/).includes('dst-ch'));
+      const chTexts = () => chSpans().map((n) => allText(n.kids).trim());
+      /* 决策表没有「理由」列（理由在整行 title 上），按表头认表 */
+      const decRows = () => collect(tree)
+        .filter((n) => n.tag === 'table')
+        .filter((t) => collect(t).some((x) => x.tag === 'th' && allText(x.kids).trim() === '结果'))
+        .flatMap((t) => collect(t).filter((x) => x.tag === 'tr').filter((tr) => collect(tr).some((x) => x.tag === 'td')));
+      const decTitles = () => decRows().map((r) => String(r.props.title || ''));
+      const decTags = () => decRows().map((r) => collect(r)
+        .filter((x) => x.tag === 'span' && String(x.props.className || '').split(/\s+/).includes('dst-ch'))
+        .map((x) => allText(x.kids).trim()).join(''));
+
+      check('流水表头有「通道」列', collect(tree).some((n) => n.tag === 'th' && allText(n.kids).trim() === '通道'), null);
+      check('决策表头也带「通道」列',
+        collect(tree).some((n) => n.tag === 'th' && allText(n.kids).trim() === '通道')
+        && decRows().length >= 2, decRows().length);
+      /* 前面的「清空模拟盘」测试把 fixture 流水清空了，这里自己补两条老流水：
+         没有 engine、没有 note 的老数据只能在落库时没有通道标记，默认当手工 */
+      const manualBefore = chTexts().filter((t) => t === '手工').length;
+      SIM_STATE.trades.unshift(
+        { id: 'chM1', symbol: 'sh515050', name: '通信ETF华夏', side: 'buy', price: 0.60, shares: 1000, fee: 5, date: '2026-11-20', at: 1 },
+        { id: 'chM2', symbol: 'sh515050', name: '通信ETF华夏', side: 'sell', price: 0.63, shares: 500, fee: 5, date: '2026-11-21', at: 2 });
+      await refresh();
+      check('没有 engine / note 的老流水显示「手工」',
+        chTexts().filter((t) => t === '手工').length === manualBefore + 2,
+        { before: manualBefore, after: chTexts() });
+      check('决策 manual / auto 都算 AI', decTags().filter((t) => t === 'AI').length >= 2, decTags());
+
+      SIM_STATE.trades.unshift(
+        { id: 'chQ', symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏', side: 'buy',
+          price: 0.66, shares: 1000, fee: 5, date: '2026-12-04', at: 120, engine: 'quant', note: '量化：回踩 20 日线不破' },
+        { id: 'chQn', symbol: 'sh515050', code: '515050', market: 'SH', name: '通信ETF华夏', side: 'sell',
+          price: 0.68, shares: 500, fee: 5, date: '2026-12-05', at: 121, note: '量化：冲高减半' });
+      await refresh();
+      check('带 engine:quant 的流水显示「量化」', chTexts().filter((t) => t === '量化').length >= 1, chTexts());
+      check('没有 engine、只有 note「量化：」的老流水也认成量化',
+        chTexts().filter((t) => t === '量化').length >= 2, chTexts());
+      check('通道标签悬停解释这条通道是什么', chSpans().some((n) => /量化引擎下的单/.test(String(n.props.title || ''))),
+        chSpans().map((n) => n.props.title));
+
+      SIM_STATE.decisions.unshift(
+        { id: 'chQD', at: Date.now() - 2e3, trigger: 'quant', action: 'buy', side: 'buy',
+          symbol: 'sh515050', name: '通信ETF华夏', code: '515050', shares: 1000, price: 0.66,
+          executed: true, reason: '评分 68 且站上 20 日线' },
+        { id: 'chSD', at: Date.now() - 4e3, trigger: 'strategy', action: 'sell', side: 'sell',
+          symbol: 'sh562360', code: '562360', executed: false, reason: '触发规则：跌破 5 日线' });
+      await refresh();
+      check('决策 trigger:quant 显示「量化」', decTags().includes('量化'), decTags());
+      check('决策 trigger:strategy 显示「规则」', decTags().includes('规则'), decTags());
+      check('决策表把理由放在整行 title 上', decTitles().some((t) => /评分 68 且站上 20 日线/.test(t)),
+        decTitles().slice(0, 3));
+
+      check('通道筛选 4 个胶囊（全部 / 量化 / AI / 规则）', chBtns().length === 4,
+        chBtns().map((n) => allText(n.kids)));
+      const qp = () => chBtns().find((n) => allText(n.kids).trim() === '量化');
+      check('筛选胶囊 title 说明只筛决策表', !!qp() && String(qp().props.title || '').includes('只看量化通道的决策'),
+        qp() && qp().props.title);
+      const allRows = decRows().length;
+      if (qp()) {
+        qp().props.onClick({});
+        await settle(8);
+        check('点「量化」：决策只剩量化那条', decRows().length === 1 && decTags().join() === '量化',
+          { rows: decRows().length, tags: decTags(), titles: decTitles() });
+        check('点「量化」：流水表不受影响', /2026-11-28/.test(allText(tree)), null);
+        if (qp()) { qp().props.onClick({}); await settle(8); }
+        check('再点一次回到全部', decRows().length === allRows, { rows: decRows().length, allRows });
+      }
+      SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== 'chQ' && t.id !== 'chQn'
+        && t.id !== 'chM1' && t.id !== 'chM2');
+      SIM_STATE.decisions = SIM_STATE.decisions.filter((d) => d.id !== 'chQD' && d.id !== 'chSD');
+      await refresh();
+    }
     const pills = sfBtns();
     check('模拟盘出现标的筛选胶囊', pills.length === 3, pills.map((n) => allText(n.kids)));
     const robo = pills.find((n) => !/全部|通信ETF华夏/.test(allText(n.kids)));
-    check('胶囊 title 说明同时过滤两表', !!robo && String(robo.props.title || '').includes('模拟成交与 AI 决策'),
+    check('胶囊 title 说明同时过滤两表', !!robo && String(robo.props.title || '').includes('模拟成交与决策记录'),
       robo && robo.props.title);
     if (robo) {
       robo.props.onClick({});
@@ -3596,12 +4020,12 @@ section('模拟盘（纸交易）');
     SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== 'sfA');
   }
 
-  /* 单独清空 AI 决策记录（用户反馈：决策记录越来越多）：只清决策、成交流水不动 */
+  /* 单独清空 决策记录（用户反馈：决策记录越来越多）：只清决策、成交流水不动 */
   {
     SIM_STATE.trades.unshift({ id: 'dcKeep', symbol: 'sh515050', name: '通信ETF华夏', side: 'buy', price: 0.61, shares: 100, fee: 5, date: '2026-12-01', at: 9 });
     const refBtn3 = collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('刷新'));
     if (refBtn3) { refBtn3.props.onClick({}); await settle(8); }
-    check('清空前决策表与成交行都在', /AI 决策记录/.test(allText(tree)) && /2026-12-01/.test(allText(tree)), null);
+    check('清空前决策表与成交行都在', /决策记录/.test(allText(tree)) && /2026-12-01/.test(allText(tree)), null);
     check('说明写明 200 条上限', /最多 200 条/.test(allText(tree)), null);
     check('说明写明未成交只留最新一条', /只留最新一条/.test(allText(tree)), null);
     const decBefore = fetchLog.filter((u) => u.includes('/sim/decisions/clear')).length;
@@ -3609,7 +4033,7 @@ section('模拟盘（纸交易）');
     check('决策表头有「清空记录」按钮', !!clrDecBtn);
     if (clrDecBtn) { clrDecBtn.props.onClick({}); await settle(8); }
     check('清空请求 /sim/decisions/clear', fetchLog.filter((u) => u.includes('/sim/decisions/clear')).length === decBefore + 1, null);
-    check('清空后决策表消失', !/AI 决策记录/.test(allText(tree)), null);
+    check('清空后决策表消失', !/决策记录/.test(allText(tree)), null);
     check('清空后成交流水保留', /2026-12-01/.test(allText(tree)), null);
     SIM_STATE.trades = SIM_STATE.trades.filter((t) => t.id !== 'dcKeep');
   }
@@ -3696,27 +4120,57 @@ section('模拟盘（纸交易）');
 
 section('四层量化面板');
 {
-  /* 面板整体包在一个 <details> 里：展开才拉 /quant/state（40 只日 K，默认不该白拉）。 */
-  const quantFold = () => collect(tree).find((n) => n.tag === 'details' && n.props && n.props.id === 'dst-quant-fold');
-  check('模拟盘页有量化折叠块', !!quantFold(), null);
+  /* 参数收在「量化」那块齿轮的弹窗里：不点齿轮就不拉 /quant/state（40 只日 K，默认不该白拉）。 */
+  const qGearBtn = () => collect(tree).find((n) => n.tag === 'button'
+    && String(n.props.className || '').includes('dst-eng-cfg')
+    && String(n.props.title || '').indexOf('量化') === 0);
+  check('量化有自己的齿轮入口', !!qGearBtn(), null);
+  check('量化不再是 <details> 折叠块', !collect(tree).some((n) => n.tag === 'details' && n.props && n.props.id === 'dst-quant-fold'), null);
 
   const beforeQuant = fetchLog.filter((u) => u.includes('/quant/state')).length;
-  check('折叠时没有白拉 /quant/state', beforeQuant === 0, beforeQuant);
+  check('没点齿轮前没有白拉 /quant/state', beforeQuant === 0, beforeQuant);
 
-  const fold = quantFold();
-  check('折叠块标题写明四层用途', /量化/.test(allText(fold.kids)), allText(fold.kids));
-  check('未启用时 hint 是「默认关闭」', /默认关闭/.test(allText(fold.kids)), allText(fold.kids));
+  const qModal = await openCfg('量化');
+  check('点齿轮弹出量化设置弹窗', !!qModal, null);
+  const qTitleNode = () => (qModal ? collect(qModal).find((n) => String(n.props.className || '').split(/\s+/).indexOf('dst-cfg-title') >= 0) : null);
+  check('弹窗标题写明用途（量化（排序选股）· 状态）',
+    !!qTitleNode() && /量化（排序选股）/.test(allText(qTitleNode().kids)), qTitleNode() && allText(qTitleNode().kids));
 
-  fold.props.onToggle({ currentTarget: { open: true } });
   await settle(12);
-  check('展开后拉了一次 /quant/state',
+  check('点开齿轮后拉了一次 /quant/state',
     fetchLog.filter((u) => u.includes('/quant/state')).length === 1,
     fetchLog.filter((u) => u.includes('/quant')));
 
   let txt = allText(tree);
   check('四层标题都在（信号/组合/风控/执行）',
     /① 信号/.test(txt) && /② 组合/.test(txt) && /③ 风控/.test(txt) && /④ 执行/.test(txt), txt.slice(0, 300));
-  check('显示候选池命中数（used/total）', /候选 6\/6 只/.test(txt), null);
+  check('候选池来源写在标题行（随机抽 + 自选 + 持仓）', /候选 34 只（随机抽 14\/31 \+ 自选 \+ 持仓）/.test(txt),
+    (txt.match(/候选[^）]*）?/g) || []).slice(0, 3));
+
+  /* 缺 K 的数量必须报出来：取不到日 K 的标的会静默退出排名，
+     不说的话用户只看到「候选 34 只」，以为全都参与了 */
+  const keepUni = QUANT_STATE.universe;
+  const requant = async () => {
+    collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+      ?.props.onClick({});
+    await settle(8);
+  };
+  QUANT_STATE.universe = { total: 34, used: 31, missing: ['sh511260', 'sz159611', 'sh515220'], scope: 'random', poolSize: 31, poolPicked: 14 };
+  await requant();
+  check('缺 K 的只数写在候选池后面', /缺 K 3/.test(allText(tree)), null);
+  check('随机范围要说清抽了几只', /随机抽 14\/31/.test(allText(tree)), null);
+
+  /* 切到「自选」时要说清是「只在自己票里挑」，否则同一个数字有两种含义 */
+  QUANT_STATE.universe = { total: 7, used: 7, missing: [], scope: 'watch', poolSize: 31, poolPicked: 0 };
+  QUANT_STATE.cfg = { ...QUANT_CFG, scope: 'watch' };
+  QUANT_STATE.simQuant = QUANT_STATE.cfg;
+  await requant();
+  check('自选范围标明「自选 + 持仓」', /自选 \+ 持仓/.test(allText(tree)), null);
+  check('自选范围不再说「随机抽」', !/随机抽/.test(allText(tree)), null);
+  QUANT_STATE.cfg = QUANT_CFG;
+  QUANT_STATE.simQuant = QUANT_CFG;
+  QUANT_STATE.universe = keepUni;
+  await requant();
 
   /* ---- ① 信号：排名列表 ---- */
   const ranks = findByClass(tree, 'dst-qrow');
@@ -3755,6 +4209,20 @@ section('四层量化面板');
     return !!(fill && fill.props.style && String(fill.props.style.width) === '100%');
   })(), collect(bars[0].kids).map((n) => n.props && n.props.className));
   check('展开行显示一句话解释', /评分 71\.67（第 1 名/.test(allText(findByClass(tree, 'dst-qdetail')[0].kids)), null);
+  /* 弹窗「显示不全」的根因：正文是 flex 列，子项默认 flex-shrink:1，内容超高时子项被压扁
+     （scrollHeight 被压成和 clientHeight 一样），表现是下半截被裁掉还没有滚动条。 */
+  const flatCss = () => (styleTags[0] ? styleTags[0].textContent : '').replace(/\n\s*/g, '');
+  check('量化弹窗：正文子项不许被压扁，超了就滚', /\.dst-cfg-body>\*\{[^}]*flex:0 0 auto/.test(flatCss()), null);
+  check('量化弹窗：正文自己是滚动容器（overscroll 不串到外层）', (() => {
+    const m = /\.dst-cfg-body\{([^}]*)\}/.exec(flatCss());
+    return !!m && /overflow:auto/.test(m[1]) && /overscroll-behavior:contain/.test(m[1]) && /min-height:0/.test(m[1]);
+  })(), null);
+  check('量化弹窗：卡片比遮罩高时顶部仍够得着（遮罩可滚 + 卡片 margin:auto）', (() => {
+    const scrim = /\.dst-peek-scrim\{([^}]*)\}/.exec(flatCss());
+    const peek = /\.dst-peek\{([^}]*)\}/.exec(flatCss());
+    return !!scrim && !!peek && /overflow:auto/.test(scrim[1]) && /align-items:flex-start/.test(scrim[1])
+      && /margin:auto/.test(peek[1]);
+  })(), null);
   const row1b = () => findByClass(tree, 'dst-qrow')[0];
   row1b().props.onClick({});
   await settle(6);
@@ -3770,12 +4238,33 @@ section('四层量化面板');
     && /dst-num/.test(String((n.props && n.props.className) || '')))
     .map((n) => n.props);
   const cfgInputs = qInputs();
-  check('量化面板 11 个参数输入框', cfgInputs.length === 11, cfgInputs.length);
+  /* 12 个：topK/minScore/holdBuffer/exitScore、maxSinglePct/maxInvestPct/rebalanceEvery、
+   * stopLoss/trail/maxDrawdown/minHoldDays、randomPick（随机范围抽几只） */
+  check('量化面板 12 个参数输入框', cfgInputs.length === 12, cfgInputs.length);
   const numOf = (v) => qInputs().find((p) => String(p.value) === String(v));
   check('topK 输入框回填 3', !!numOf(3), qInputs().map((p) => p.value));
   check('minScore 回填 55', !!numOf(55), null);
   check('stopLossPct 回填 -8', !!numOf(-8), null);
   check('maxInvestPct 回填 80', !!numOf(80), null);
+  check('randomPick 回填 14', !!numOf(14), qInputs().map((p) => p.value));
+
+  /* 范围只有两档：自选 / 随机。按钮必须成对出现，且当前档要带 dst-on。
+     注意整页别处还有 dst-seg（模拟盘的「买入/卖出」），必须限定在量化面板里找。 */
+  const seg = collect(quantRoot()).find((n) => /dst-seg/.test(String(n.props.className || '')));
+  check('范围选择器渲染', !!seg, null);
+  const segBtns = seg ? collect(seg).filter((n) => n.tag === 'button') : [];
+  check('范围选择器有两个按钮', segBtns.length === 2, segBtns.map((b) => allText(b.kids)));
+  check('范围按钮是「自选 / 随机」',
+    segBtns.length === 2 && allText(segBtns[0].kids) === '自选' && allText(segBtns[1].kids) === '随机',
+    segBtns.map((b) => allText(b.kids)));
+  check('默认高亮「随机」', segBtns.length === 2
+    && /dst-on/.test(String(segBtns[1].props.className || ''))
+    && !/dst-on/.test(String(segBtns[0].props.className || '')), segBtns.map((b) => b.props.className));
+  check('同类去重开关默认勾上', (() => {
+    const cb = collect(quantRoot()).find((n) => n.tag === 'input' && n.props.type === 'checkbox'
+      && n.props.title === '同类只留一只');
+    return cb && cb.props.checked === true;
+  })(), null);
 
   /* 风控体检条：总资产 / 仓位 / 回撤 / 可动用 */
   const risk = findByClass(tree, 'dst-qrisk')[0];
@@ -4227,6 +4716,29 @@ section('预警触发带动作建议和量比');
     findByClass(tree, 'dst-err-badge').length);
 }
 
+section('连续失败后轮询退避（抽风时不硬砸接口）');
+{
+  const poke = () => { for (const it of [...intervals.values()]) it.fn(); };
+  const stateHits = () => fetchLog.filter((u) => u.includes('/state')).length;
+
+  FAULT = 'offline';
+  for (let k = 0; k < 3; k++) { poke(); await settle(8); }
+  const before = stateHits();
+  poke(); poke();
+  await settle(10);
+  check('连续失败 3 次后这一拍被跳过（不再每 5 秒硬砸）', stateHits() === before, { before, after: stateHits() });
+
+  FAULT = null;
+  check('断网恢复后手动刷新仍然立刻生效', clickTitle('立即刷新行情'));
+  await settle(10);
+  const afterManual = stateHits();
+  check('手动刷新真的打了一次 /state', afterManual > before, { before, afterManual });
+
+  poke();
+  await settle(10);
+  check('成功一次后失败计数归零，定时轮询恢复', stateHits() > afterManual, stateHits() - afterManual);
+}
+
 section('旧宿主不认新设置项时的提示');
 {
   const poke = () => { for (const it of [...intervals.values()]) it.fn(); };
@@ -4275,6 +4787,15 @@ section('旧宿主不认新设置项时的提示');
   check('再点一次关闭盘前计划', toggleRow('盘前计划'));
   await settle(12);
   check('盘前计划恢复关闭', STATE.settings.autoPlanEnabled === false, STATE.settings.autoPlanEnabled);
+
+  // 一键补齐示例：空列表时的引导按钮，必须真的打到 /examples，并把结果说出来
+  check('设置页有「示例自选」按钮', allText(tree).includes('示例自选')
+    && allText(tree).includes('一键补齐示例'), null);
+  const exBefore = examplesLog.length;
+  check('点一下一键补齐示例', toggleRow('示例自选'));
+  await settle(12);
+  check('发出了 /examples 请求', examplesLog.length === exBefore + 1, examplesLog.length - exBefore);
+  check('按钮给出结果提示', /已加入 3 只示例/.test(allText(tree)), allText(tree).slice(0, 200));
 
   // 空闲透明：默认开（行情条空闲时无底色边框），关掉后条上挂 dst-solid
   check('设置页有「空闲透明」开关', allText(tree).includes('空闲透明'), null);

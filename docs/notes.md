@@ -115,7 +115,9 @@ node scripts/peek-pack.mjs sh600519 short
   `ctx.effect(() => ctx.webServer.register({ kind: 'exact', path, handler }), '说明')`，
   这样插件卸载时路由会一起注销。handler 统一过了 `safe()`：任何异常都变成 200 + `{ ok:false, error }`，
   不会让 DSH 的 HTTP 服务给用户抛 500。缓存 TTL：行情 2s / K线 15s / 分时 20s / 盘口 3s。
-- **客户端半边**（`lib/client.js`）：`window.__ModuleLoader__.load({ id, factory })`，`id` 必须等于包名，
+- **客户端半边**（源码在 `src/client/*.js`，`node scripts/build-client.mjs` 拼成 `lib/client.js`，
+  12 个片段按功能切、顺序不变、同一个 factory 作用域；**别直接改 `lib/client.js`**）：
+  `window.__ModuleLoader__.load({ id, factory })`，`id` 必须等于包名，
   只 `require('react')`（浏览器模块表里只有 react 等 9 个模块，DSH 文档明确禁止 require 它自己的内部包）。
   唯一的对外请求是 `fetch('/api/stock-bar/...')`。
 - **侧边栏页（可选，接 dsh-better-sidebar）**：客户端模块的静态 `inject` 仍然只有 `slots`；better-sidebar
@@ -309,4 +311,3 @@ node scripts/peek-pack.mjs sh600519 short
 
 待提交的条目已经写好：[`contrib/awesome-dsh-plugin.yml`](contrib/awesome-dsh-plugin.yml)，
 对应目标是 `data/plugins/NoCandles__dsh-stock-bar.yml`（该列表一个插件一个 YAML 文件，README 由脚本生成）。
-

@@ -7,6 +7,15 @@
 
 钉在 DSH 窗口顶部的股票行情条：看行情、记持仓、画 K 线、让 AI 复盘。
 
+<p align="center">
+  <img src="assets/screenshot-bar.png" alt="顶栏行情条" width="49%">
+  <img src="assets/screenshot-portfolio.png" alt="持仓面板" width="49%">
+</p>
+<p align="center">
+  <img src="assets/screenshot-kline.png" alt="K 线与副图" width="49%">
+  <img src="assets/screenshot-ai.png" alt="AI 分析" width="49%">
+</p>
+
 ## 功能
 
 - **四层量化（排序选股）**：模拟盘页勾「启用」后多出一块「量化」——① **信号**：八因子（趋势 / 多头排列 / 5日涨幅 / 20日涨幅 / 量比 / 距20日高 / RSI适配 / 低波动）先做**横截面百分位排名**再按权重合成 0~100 分，只买前 K 名且不低于最低分，持仓掉到「保持区」外或跌破掉队线才换；② **组合**：按分数分配目标权重，单票与总仓位双上限，按「调仓间隔」个交易日才重排一次（防止天天刷手续费）；③ **风控**：止损、追踪止盈每天查，回撤熔断 / 单日笔数 / 现金地板决定「今天还能不能买」（熔断日只卖不买），止损不受最短持有天数限制；④ **执行**：目标权重 vs 现有持仓算出具体买卖股数（一手取整、含佣金与最小调仓额），并能在历史日 K 上**回测**同一套参数（总收益 / 年化 / 最大回撤 / 夏普 / 波动率 / 胜率 / 期末权益），改完参数立刻能验证有没有变好。**量化只出计划，从不下单**——真成交仍走模拟盘那一套
@@ -51,14 +60,14 @@ dsh plugin --profile desktop remove dsh-stock-bar
 ## 自检
 
 ```bash
-node scripts/verify.mjs           # 宿主（联网 507 条，离线 --offline 378 条）
-node scripts/verify-client.mjs    # 客户端渲染 1038 条
-node scripts/verify-live.mjs      # 真 HTTP 端到端 212 条
+node scripts/verify.mjs           # 宿主（联网 550 条，离线 --offline 417 条）
+node scripts/verify-client.mjs    # 客户端渲染 1127 条
+node scripts/verify-live.mjs      # 真 HTTP 端到端 239 条
 node scripts/verify-analysis.mjs  # AI 数据包 187 条
-node scripts/verify-quant.mjs     # 量化内核（纯函数，不联网）144 条
+node scripts/verify-quant.mjs     # 量化内核（纯函数，不联网）225 条
 ```
 
-合计 2088 条断言（`verify.mjs` 按联网 507 条计；离线跑 `--offline` 是 1959 条），不需要 DSH，也不需要任何密钥。分时点数、路由条数这类断言按
+合计 2328 条断言（`verify.mjs` 按联网 550 条计；离线跑 `--offline` 是 2195 条），不需要 DSH，也不需要任何密钥。分时点数、路由条数这类断言按
 **当前时段 / 源码实际路由数**动态算，不会因为盘中或新增一条路由就红。
 
 ## 说明
@@ -67,7 +76,7 @@ node scripts/verify-quant.mjs     # 量化内核（纯函数，不联网）144 �
 - 行情条在 DSH 窗口内，不是覆盖全桌面的悬浮窗
 - 展开的行情条是一张宽度自适应的小浮卡，空白处不拦截点击；嫌它压着内容就点「—」折叠成胶囊，点胶囊再展开（不做悬停自动展开，避免鼠标一移开界面就消失）
 - 折叠胶囊不自己写坐标，而是 `createPortal` 进共享容器 `#dsh-topbar-dock`，靠 flex `order` 与其它顶栏插件排队（本插件 `order:40` 靠左，「每日一关」`order:90` 靠右）；容器 `pointer-events:none`，只有子项吃点击
-- 只改 `lib/client.js` 刷新页面即可；改了 `lib/index.js`（宿主）必须重启 DSH
+- 客户端半边拆在 `src/client/*.js`（12 个片段），改完跑 `node scripts/build-client.mjs` 拼成 `lib/client.js`，刷新页面即可；`lib/client.js` 是产物，别直接改。改了 `lib/index.js`（宿主）必须重启 DSH
 
 接口、实现细节与已知限制见 [docs/notes.md](docs/notes.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
