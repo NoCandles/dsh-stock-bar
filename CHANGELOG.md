@@ -1,5 +1,10 @@
 # 更新日志
 
+## 1.16.2（2026-12-14）
+
+- **调整：模拟盘里的弹窗不再压暗整个窗口**。引擎设置（AI / 策略规则 / 量化）、持仓明细、K 线这三个弹窗共用一层 `.dst-peek-scrim`，以前是 `rgba(0,0,0,.42)` 的黑色遮罩，打开后行情条和持仓表都被盖暗。现在去掉背景色，只保留一层透明的点击层：卡片照旧浮在上面，点空白处依然关闭，只是不再挡住看行情。
+- **自检**：`verify-client.mjs` 加 1 条样式断言「遮罩不压暗背景」，client 1143 → 1144；`verify.mjs --offline` 440、`verify-quant.mjs` 225、`verify-analysis.mjs` 187 不变。
+
 ## 1.16.1（2026-12-14）
 
 - **修复：停靠条跟随的观察器不再盯整棵 body**。原来用 `new MutationObserver(bump)` 观察 `document.body` 的 `{ childList: true, subtree: true }` 来发现「切页 / 标签行出现或消失」——DSH 对话区流式输出时每一帧都在改 DOM，行情条被无谓唤醒，一轮回复里要空跑很多次。现在拆成三条窄观察器：① 会话 `header`（标签行所在的小容器，`childList + subtree`，属性只放行 `class` / `style` / `hidden` / `aria-hidden`）；② 常驻的 `mainPanel`（只 `childList` + `data-global-panel`；切到全局面板时 header 整棵被卸载，靠它感知并重绑）；③ 外壳 `frame` 的布局属性（侧栏/右栏开合、拖拽/动画起止，不订 `style`）。`ResizeObserver` 也顺手补上 `mainPanel` 与 `header`。初次挂载若宿主外壳还没渲染出来，临时在 `body` 上看 `childList`，外壳一出现立刻换成窄观察器。

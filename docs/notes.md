@@ -229,6 +229,10 @@ node scripts/peek-pack.mjs sh600519 short
   （`openSym` 只存**一个** symbol，一次只看一只；再点同一个就收起）。固定高度、头部与合计钉住，
   只有成交流水在里面滚；点空白处（`.dst-peek-scrim`）或 ✕ 关闭。之所以要弹窗而不是在行下面展开：
   560px 侧栏里 7~9 列的表格本来就要横向拖，再塞一段明细会把行高和列宽一起搞乱。
+  **遮罩只当点击层、不压暗背景**（v1.16.2，用户「不要这个遮罩层」）：`.dst-peek-scrim` 的
+  `background` 是 `none`——这个 class 被模拟盘三个弹窗（引擎设置 / 持仓明细 / K 线）共用，
+  谁也别再给它加 `rgba(0,0,0,…)` 或毛玻璃；否则行情条和持仓表又被盖暗。`verify-client.mjs`
+  有一条样式断言盯着它，改成半透明黑会直接红。
 - **表格自己的横向滚动条**：`.dst-tscroll{overflow-x:auto;max-width:100%;overscroll-behavior-x:contain}`。
   `overscroll-behavior-x` 是为了滚到边缘时不再把父级/页面一起带着横滑。**总盈亏小节放在这个容器外面**，
   否则滚到最右才看得到尾巴；合计/等式行也不参与 `tbody` 的 hover、不被压暗。

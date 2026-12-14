@@ -181,8 +181,10 @@ body[data-ds-dark-theme] .dst-theme{--dst-up:#ff6b6b;--dst-down:#2fd08a;
   from{opacity:0;transform:translateX(-50%) translateY(-8px)}
   to{opacity:1;transform:translateX(-50%) translateY(0)}}
 
-/* K线弹窗：从模拟盘记录里点标的打开。遮罩压暗 + 居中卡片，点遮罩关 */
-.dst-peek-scrim{position:fixed;inset:0;z-index:1300;background:rgba(0,0,0,.42);
+/* 模拟盘里的三个弹窗（引擎设置 / 持仓明细 / K线）共用这层：居中卡片 + 整窗口的点击层。
+   **不压暗背景**（2026-12-14 用户「不要这个遮罩层」）——行情条、持仓表都还看得见，
+   点卡片外面依然是关闭，只是不再盖一层黑。 */
+.dst-peek-scrim{position:fixed;inset:0;z-index:1300;background:none;
   display:flex;align-items:flex-start;justify-content:center;overflow:auto;pointer-events:auto}
 .dst-peek{width:min(860px,calc(100vw - 32px));max-height:min(76vh,680px);overflow:auto;
   background-color:var(--dst-base);background-image:linear-gradient(var(--dst-bg),var(--dst-bg));

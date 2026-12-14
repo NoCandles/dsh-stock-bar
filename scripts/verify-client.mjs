@@ -3753,6 +3753,14 @@ section('模拟盘（纸交易）');
   // 点遮罩关闭
   const scrim = findByClass(tree, 'dst-peek-scrim')[0];
   check('弹窗有遮罩可点空白关闭', !!scrim, null);
+  /* 遮罩只当点击层，不压暗背景：行情条/持仓表在弹窗打开时仍然看得见 */
+  check('遮罩不压暗背景（background 不为半透明黑）', (() => {
+    const css = (styleTags[0] ? styleTags[0].textContent : '').replace(/\n\s*/g, '');
+    const m = /\.dst-peek-scrim\{([^}]*)\}/.exec(css);
+    if (!m) return false;
+    const bg = (/background(?:-color)?:([^;}]*)/.exec(m[1]) || [])[1] || '';
+    return /^(none|transparent)$/.test(bg.trim()) && !/rgba?\(/.test(bg);
+  })(), null);
   if (scrim) { scrim.props.onClick({}); await settle(2); }
   check('点遮罩关掉弹窗', findByClass(tree, 'dst-sp').length === 0, null);
   // 也能从「已清仓」那一行直接点开

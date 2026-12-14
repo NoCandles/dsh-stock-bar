@@ -61,13 +61,13 @@ dsh plugin --profile desktop remove dsh-stock-bar
 
 ```bash
 node scripts/verify.mjs           # 宿主（联网 550 条，离线 --offline 417 条）
-node scripts/verify-client.mjs    # 客户端渲染 1143 条
+node scripts/verify-client.mjs    # 客户端渲染 1144 条
 node scripts/verify-live.mjs      # 真 HTTP 端到端 239 条
 node scripts/verify-analysis.mjs  # AI 数据包 187 条
 node scripts/verify-quant.mjs     # 量化内核（纯函数，不联网）225 条
 ```
 
-合计 2344 条断言（`verify.mjs` 按联网 550 条计；离线跑 `--offline` 是 2211 条），不需要 DSH，也不需要任何密钥。分时点数、路由条数这类断言按
+合计 2345 条断言（`verify.mjs` 按联网 550 条计；离线跑 `--offline` 是 2212 条），不需要 DSH，也不需要任何密钥。分时点数、路由条数这类断言按
 **当前时段 / 源码实际路由数**动态算，不会因为盘中或新增一条路由就红。
 
 ## 说明
