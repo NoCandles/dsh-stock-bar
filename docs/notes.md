@@ -309,6 +309,22 @@ node scripts/peek-pack.mjs sh600519 short
   原样带回，丢了就会每次 tick 都当成调仓日。`cashFloorPct` 同理——它和设置页共用同一份
   口径，两处读写的是同一个数。
 
+**调仓日按交易日数，不按自然日（v1.16.4）。** `tradingDaysBetween` / `rebalanceSchedule`
+（都在 `lib/quant.js`）是唯一口径：宿主 `runQuantTick` 的闸门、`/quant/state` 与 `/sim/state`
+返回的 `rebalance`、客户端状态条和面板提示全读它。改之前有三层叠加让「每 N 个交易日调一次仓」
+名存实亡：① 宿主用「自然日 × 0.7」折算交易日，7×0.7=4.9 < 5，每 5 个交易日被拖成 6 天，
+过个周末体感就是一周多；② 闸门放行了就 `fired++`，`lastRun` 在 0 笔成交时照样盖成当天——
+账户里 `lastRun: '20261210'` 就是这么来的，那天连一条量化决策都没有，却把下一轮调仓推后了；
+③ 非调仓日只跳过 `plan.buys`，评分掉队单（`exitSignal` 的 `exitScore` 分支）照卖，所以看起来
+天天在调仓。现在：① 只数周一~周五（不建法定节假日表，节后第一个交易日自然补上）；
+② `quantPlan` 在非调仓日把 `exitScore` 压成 -1（`normalizeCfg` clamp 到 0，分数恒 ≥ 0，不可能触发），
+只留止损/追踪止盈，与 `backtest()` 里非调仓日的 `exitCfg` 完全同口径（回测一直是对的）；
+③ `quantRebalanceOf` 会核对 `lastRun` 那天到底有没有 `engineOfTrade === 'quant'` 的成交，
+没有就把这个日期作废，`rebalanceSchedule` 以 `stale` 带回、按「从未调过仓」处理，当天即可调仓；
+④ `simHeldDays`（`minHoldDays` 用）也改用 `tradingDaysBetween` 数交易日。
+`lastRun` 仍然只在调仓日、且有真实成交（`fired > 0`）时写入；非调仓日止损/追踪止盈卖掉后
+直接 `return fired`，不会把那一天误记成调仓日。**别再改回「自然日 × 0.7」，也别在非调仓日放行评分掉队单。**
+
 ## 已知限制
 
 - 它是 DSH **窗口内**的状态栏，不是操作系统级的悬浮窗。页面级客户端插件没有创建

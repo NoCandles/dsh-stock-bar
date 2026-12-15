@@ -1,5 +1,12 @@
 # 更新日志
 
+## 1.16.4（2026-12-15）
+
+- **修复：量化调仓日「看起来固定在周几 / 迟迟不自动调仓」**。用户反馈量化不按「每 5 个交易日」动手。查下来是三层叠加：① 宿主 `runQuantTick` 用「自然日 × 0.7」折算交易日，7 × 0.7 = 4.9 < 5，每 5 个交易日被拖成 6 天，跨个周末体感就是固定在周初；② 调仓日只要闸门放行就 `fired++`，`lastRun` 在 0 笔成交时也照样盖成当天（这个账户里 `lastRun: '20261210'` 就是这么来的——那天量化一条决策都没有），下一轮倒计时被一个空的「已调仓」卡住；③ 非调仓日只跳过买入计划，评分掉队单照卖，所以看起来天天在调仓、却没有按周期换仓。
+- **现在**：新增 `tradingDaysBetween` / `rebalanceSchedule`（`lib/quant.js`），只数周一至周五，宿主 `runQuantTick` 的闸门、`/quant/state` 与 `/sim/state` 的 `rebalance` 字段、客户端状态条和量化面板全读这一份口径；非调仓日 `quantPlan` 把 `exitScore` 压成 -1，只留止损/追踪止盈，与 `backtest()` 的非调仓日同口径；`quantRebalanceOf` 会核对 `lastRun` 当天有没有 `engineOfTrade === 'quant'` 的成交，没有就作废该日期（`rebalanceSchedule` 以 `stale` 带回），按从未调过仓处理；`simHeldDays` 也改用交易日数。`lastRun` 仍只在调仓日且有真实成交时写入。
+- **界面上能看到**：状态条从「不是调仓日 · 已过 N 个交易日」改为写明「上次 MM-DD，每 N 个交易日调一次 · 下次调仓 MM-DD · 止损/追踪止盈照常盯」；脏 `lastRun` 被作废时提示「上次记的 MM-DD 没成交、不算数；这一次等信号」；量化面板 ② 组合写明上次/下次调仓日与已过交易日，或在到点时提示「下个成交时段会自动调仓」。
+- **自检**：`verify-quant.mjs` 加 16 条（`tradingDaysBetween` 跨周末/跨月/反向/非法、`rebalanceSchedule` 到期/未到期/脏 lastRun/空调仓日/非法 today/every 夹取），quant 225 → 241；`verify.mjs --offline` 加 1 条（`/sim/state` 带 `quantRebalance`），440 → 441；`verify-client.mjs` 加 5 条（状态条与面板文案），client 1146 → 1151；`verify-analysis.mjs` 187 不变；联网 `verify.mjs` 574、`verify-live.mjs` 239 全绿。
+
 ## 1.16.3（2026-12-14）
 
 - **修复：点开模拟盘弹窗时「闪一下」**。1.16.2 去掉遮罩的压暗后仍会闪，根因是两层叠加：① 弹窗外壳 `Modal` 以前先 `useState(null)` 原地渲染一帧，那一刻内容还挂在带 `transform` 的 `.dst-panel` 里，`position:fixed` 相对面板定位、被面板 `overflow:hidden` 裁剪，下一帧 `setHost` 后才 portal 到 `body` 跳到窗口中央；② 卡片自带 0.14s 淡入上移动画（`dst-peekin`）。现在 `host` 在 render 里用 `useMemo` 建好、`useLayoutEffect` 同步 append 到 `body`，第一帧就是整窗口的 portal；入场动画整段删掉，点了就直接出现。引擎设置（AI / 策略规则 / 量化）、持仓明细、K 线三个弹窗都受益。

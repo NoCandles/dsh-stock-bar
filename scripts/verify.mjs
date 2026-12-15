@@ -1134,6 +1134,10 @@ section('模拟盘 /sim —— 纸交易全流程');
 
   const st = await call(ctx, '/sim/state');
   check('GET /sim/state 返回账户', st.json.ok === true && !!st.json.account, st.json.ok);
+  check('GET /sim/state 带调仓日判定 quantRebalance（没调过仓 → 今天就是调仓日）',
+    !!st.json.quantRebalance && st.json.quantRebalance.due === true && st.json.quantRebalance.lastRun === ''
+    && st.json.quantRebalance.every === 5 && /^\d{8}$/.test(String(st.json.quantRebalance.next || '')),
+    st.json.quantRebalance);
   check('现金按 FIFO 扣减', st.json.account.cash === 100000 - (0.67 * 10000 + 5) + (0.70 * 4000 - 5),
     { cash: st.json.account.cash });
   check('FIFO 持仓 6000 股', st.json.account.positions.some((p) => p.symbol === 'sh515050' && p.shares === 6000),

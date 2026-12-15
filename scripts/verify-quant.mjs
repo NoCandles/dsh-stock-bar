@@ -16,7 +16,7 @@ import {
   riskState, checkBuy, targetWeights, targetWeightsDetail, exitSignal, planOrders,
   etfTag, pickRandomUniverse, ETF_TAG,
   normalizeOverlay, reviewMetrics,
-  backtest,
+  backtest, tradingDaysBetween, rebalanceSchedule,
 } from '../lib/quant.js';
 
 let pass = 0;
@@ -698,6 +698,39 @@ section('随机范围：按日期种子抽池');
   // 随机不是为了随机而随机：14 只里品类要够多，否则 topK 会被同质化品种占满
   const uniq = new Set(a.map((s) => etfTag(s, ''))).size;
   check('抽到 14 只里至少 10 个不同品类', uniq >= 10, uniq);
+}
+
+section('调仓日：按交易日计，旧版「空调仓日」不算数');
+{
+  check('12-10(四)→12-15(二) 过了 3 个交易日', tradingDaysBetween('20261210', '20261215') === 3, tradingDaysBetween('20261210', '20261215'));
+  check('跨周末：周五 12-18→周一 12-21 只算 1 个交易日', tradingDaysBetween('20261218', '20261221') === 1, tradingDaysBetween('20261218', '20261221'));
+  check('同一天过 0 个交易日', tradingDaysBetween('20261215', '20261215') === 0);
+  check('反向或非法日期返回 0', tradingDaysBetween('20261215', '20261210') === 0 && tradingDaysBetween('bad', '20261215') === 0);
+
+  const a = rebalanceSchedule({ lastRun: '20261210', every: 5, today: '20261215', hasTrades: true });
+  check('12-15 只过了 3/5 个交易日 → 还不是调仓日', a.due === false && a.days === 3, a);
+  check('下次调仓是 12-17（第 5 个交易日）', a.next === '20261217', a.next);
+  const b = rebalanceSchedule({ lastRun: '20261210', every: 5, today: '20261216', hasTrades: true });
+  check('12-16 过了 4 个交易日 → 仍不到', b.due === false && b.days === 4, b);
+  const c = rebalanceSchedule({ lastRun: '20261210', every: 5, today: '20261217', hasTrades: true });
+  check('12-17 满 5 个交易日 → 到调仓日', c.due === true && c.days === 5 && c.next === '20261217', c);
+  const old = rebalanceSchedule({ lastRun: '20261214', every: 5, today: '20261221', hasTrades: true });
+  check('旧公式 7×0.7=4.9<5 会拖到周二；新规则 12-21 满 5 个交易日就算到期', old.due === true && old.days === 5, old);
+
+  const none = rebalanceSchedule({ lastRun: '', every: 5, today: '20261215' });
+  check('从没调过仓 → 今天就是调仓日', none.due === true && none.days === null && none.lastRun === '' && none.stale === '', none);
+  const stale = rebalanceSchedule({ lastRun: '20261210', every: 5, today: '20261215', hasTrades: false });
+  check('lastRun 那天 0 笔量化成交 → 脏数据作废，按没调过仓处理', stale.due === true && stale.lastRun === '' && stale.stale === '20261210', stale);
+  const same = rebalanceSchedule({ lastRun: '20261215', every: 5, today: '20261215', hasTrades: true });
+  check('当天刚调完 → 不是调仓日，下次 12-22', same.due === false && same.days === 0 && same.next === '20261222', same);
+  const one = rebalanceSchedule({ lastRun: '20261215', every: 1, today: '20261216', hasTrades: true });
+  check('间隔 1 个交易日：隔一天就到', one.due === true, one);
+  const wk = rebalanceSchedule({ lastRun: '20261218', every: 1, today: '20261220', hasTrades: true });
+  check('周末不计：周五调完到周日还没过 1 个交易日，下次是周一', wk.due === false && wk.next === '20261221', wk);
+  const clamped = rebalanceSchedule({ lastRun: '', every: 99, today: '20261215' });
+  check('间隔夹到 1~60，非法值按默认 5', clamped.every === 60 && rebalanceSchedule({ lastRun: '', every: 'x', today: '20261215' }).every === 5, clamped.every);
+  const badToday = rebalanceSchedule({ lastRun: '', every: 5, today: '2026x' });
+  check('today 非法回退真实日期且不炸', badToday.due === true && /^\d{8}$/.test(badToday.next), badToday);
 }
 
 console.log(`\n==== 通过 ${pass} / 失败 ${fail} ====`);

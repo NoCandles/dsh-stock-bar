@@ -60,14 +60,14 @@ A "股票" tab also appears in the right sidebar (same components as the top str
 ## Self-checks
 
 ```bash
-node scripts/verify.mjs           # host, 417 assertions offline / 550 online
-node scripts/verify-client.mjs    # client rendering, 1146 assertions
+node scripts/verify.mjs           # host, 441 assertions offline / 574 online
+node scripts/verify-client.mjs    # client rendering, 1151 assertions
 node scripts/verify-live.mjs      # real HTTP end-to-end, 239 assertions
 node scripts/verify-analysis.mjs  # AI data pack, 187 assertions
-node scripts/verify-quant.mjs     # quant kernel (pure functions, offline), 225 assertions
+node scripts/verify-quant.mjs     # quant kernel (pure functions, offline), 241 assertions
 ```
 
-2347 assertions in total (`verify.mjs` counted online at 550; `--offline` makes it 2214); none of them need DSH or any API key.
+2392 assertions in total (`verify.mjs` counted online at 574; `--offline` makes it 2259); none of them need DSH or any API key.
 
 ## Notes
 

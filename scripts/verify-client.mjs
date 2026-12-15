@@ -672,6 +672,7 @@ function fakeFetch(url, init = {}) {
       simStrategy: SIM_STATE.simStrategy,
       simEngine: SIM_STATE.simEngine,
       simQuant: SIM_STATE.simQuant,
+      quantRebalance: SIM_STATE.quantRebalance,
       decisions: SIM_STATE.decisions,
       trades: SIM_STATE.trades.slice(0, 300), quotes: SIM_STATE.quotes };
   }
@@ -765,7 +766,7 @@ function fakeFetch(url, init = {}) {
     // simQuant 必须跟着 STATE.settings.simQuant 走：真宿主里 /quant/state 读的就是这份设置，
     // 写死一份会让「改参数 → 重拉 → 输入框弹回旧值」这条链路测不出来。
     const simQuant = { ...QUANT_CFG, ...(STATE.settings.simQuant || {}) };
-    body = { ...QUANT_STATE, cfg: simQuant, simQuant, runNow: u.includes('run=1') };
+    body = { ...QUANT_STATE, cfg: simQuant, simQuant, rebalance: SIM_STATE.quantRebalance, runNow: u.includes('run=1') };
   }
   else if (u.includes('/calendar')) {
     body = u.includes('symbol=') ? CAL_SYMBOL : CAL_PORTFOLIO;
@@ -3656,6 +3657,23 @@ section('模拟盘（纸交易）');
     await refreshSim();
     check('没过调仓间隔 → 「今天不是调仓日」并说明止损照常盯',
       /不是调仓日/.test(runTxt()) && /止损/.test(runTxt()), runTxt());
+
+    /* 调仓日以宿主 /sim/state 的 quantRebalance 为准：宿主按交易日数，还会把旧版
+       「空调仓日」（那天 0 笔量化成交）留下的脏 lastRun 作废。本地兜底只给老宿主用。 */
+    SIM_STATE.simQuant = { enabled: true, rebalanceEvery: 5, lastRun: '20261210' };
+    SIM_STATE.quantRebalance = { due: false, days: 3, every: 5, lastRun: '20261210', next: '20261217', stale: '' };
+    await refreshSim();
+    check('宿主说没到调仓日 → 写清上次 12-10 与下次调仓 12-17',
+      /不是调仓日/.test(runTxt()) && /上次 12-10/.test(runTxt()) && /下次调仓 12-17/.test(runTxt()), runTxt());
+    SIM_STATE.simQuant = { enabled: true, rebalanceEvery: 5, lastRun: '20261214' };
+    SIM_STATE.quantRebalance = { due: true, days: null, every: 5, lastRun: '', next: '20261215', stale: '20261214' };
+    await refreshSim();
+    check('脏 lastRun 不算数 → 宿主说今天到期，界面就按调仓日显示并点明上次没成交',
+      /今天调仓日/.test(runTxt()) && /12-14/.test(runTxt()) && /不算数/.test(runTxt()), runTxt());
+    SIM_STATE.quantRebalance = undefined;
+    SIM_STATE.simQuant = { enabled: true, rebalanceEvery: 5, lastRun: todayK };
+    await refreshSim();
+    check('老宿主没这字段 → 本地兜底仍能认出今天已调过仓', /今天已调过仓/.test(runTxt()), runTxt());
     SIM_STATE.simQuant = { enabled: false, rebalanceEvery: 5, lastRun: '' };
     await refreshSim();
   }
@@ -4361,6 +4379,21 @@ section('四层量化面板');
   QUANT_STATE.cfg = QUANT_CFG;
   QUANT_STATE.simQuant = QUANT_CFG;
   QUANT_STATE.universe = keepUni;
+  await requant();
+
+  /* 调仓日提示：宿主 /quant/state 的 rebalance 直接写进 ② 组合 */
+  SIM_STATE.quantRebalance = { due: false, days: 3, every: 5, lastRun: '20261210', next: '20261217', stale: '' };
+  await requant();
+  txt = allText(tree);
+  check('② 组合写出上次/下次调仓日与已过交易日',
+    /上次 12-10/.test(txt) && /下次调仓 12-17/.test(txt) && /已过 3 个交易日/.test(txt),
+    (txt.match(/每 5 个交易日[^；]*/g) || []).slice(0, 2));
+  SIM_STATE.quantRebalance = { due: true, days: null, every: 5, lastRun: '', next: '20261215', stale: '20261210' };
+  await requant();
+  txt = allText(tree);
+  check('脏 lastRun 作废时说清「上次 12-10 没成交、不算数、下个成交时段自动调仓」',
+    /12-10/.test(txt) && /没成交，不算数/.test(txt) && /下个成交时段会自动调仓/.test(txt), null);
+  SIM_STATE.quantRebalance = undefined;
   await requant();
 
   /* ---- ① 信号：排名列表 ---- */
