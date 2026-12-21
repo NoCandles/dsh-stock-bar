@@ -570,6 +570,27 @@ section('POST /alerts/save + /remove + /ack（新增：价格预警）');
   check('ack 不存在的 id 返回 ok:false', badAck.json.ok === false, badAck.json);
 }
 
+section('移出自选时联动清掉它的预警（在线）');
+{
+  const add = await post('/api/stock-bar/items/save', { input: '600036' });
+  check('先把招商银行加回自选', add.json.ok === true && add.json.item && add.json.item.symbol === 'sh600036',
+    { ok: add.json.ok, error: add.json.error, item: add.json.item && add.json.item.symbol });
+  const mk = await post('/api/stock-bar/alerts/save', { symbol: 'sh600036', kind: 'price', op: '>=', value: 0.01 });
+  check('给招商银行建一条必命中的预警', mk.json.ok === true && !!mk.json.alert, mk.json.error);
+  // 先轮询一次把队列消费掉，避免上一段残留影响下面的 fired 断言
+  await call('/api/stock-bar/state');
+  const rm = await post('/api/stock-bar/items/remove', { symbol: 'sh600036' });
+  check('删除成功并回报连带清掉的预警条数',
+    rm.json.ok === true && rm.json.removed === true && Number(rm.json.removedAlerts) >= 1,
+    { ok: rm.json.ok, removed: rm.json.removed, removedAlerts: rm.json.removedAlerts });
+  check('删除响应的 state 里已没有招商银行的预警',
+    !(rm.json.state && rm.json.state.alerts || []).some((a) => a.symbol === 'sh600036'), null);
+  const st = await call('/api/stock-bar/state');
+  check('后续轮询的 alerts 里也没有招商银行', !(st.json.alerts || []).some((a) => a.symbol === 'sh600036'), null);
+  check('后续轮询的 fired 里也不会再弹出招商银行', !(st.json.fired || []).some((a) => a.symbol === 'sh600036'),
+    st.json.fired && st.json.fired.map((a) => a.symbol));
+}
+
 section('GET /ai/models（新增：模型目录）');
 {
   const r = await call('/api/stock-bar/ai/models');

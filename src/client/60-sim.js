@@ -70,6 +70,9 @@
       const risk = (data && data.risk) || null;
       const scored = (data && data.scored) || [];
       const exits = (data && data.exits) || [];
+      const exitWaits = (data && data.exitWaits) || [];
+      /* 日内闸门体检（v1.16.8）：{now, phase:'watch'|'confirm'|'force', start, force, volMin} */
+      const intraday = (data && data.intraday) || null;
       const uni = (data && data.universe) || null;
       const deduped = (data && data.deduped) || [];
       const budget = (data && data.budget) || null;
@@ -109,6 +112,30 @@
         if (v === cur) return;
         setCfg({ [k]: v });
       };
+      /* 时点输入（HH:MM）：和数字一样，失焦/回车才提交；服务端会归一化/钳位，提交后清草稿回填真值 */
+      const commitClock = (k, raw) => {
+        const text = String(raw == null ? '' : raw).trim();
+        const cur = cfg[k] == null ? '' : String(cfg[k]);
+        setDraft((d) => { const n = { ...d }; delete n[k]; return n; });
+        if (text === cur) return;
+        setCfg({ [k]: text });
+      };
+      const clock = (k, label, tip) => h('label', {
+        style: { display: 'flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' },
+        title: tip,
+      },
+        h('span', { className: 'dst-note' }, label),
+        h('input', {
+          type: 'text', className: 'dst-input dst-num', title: tip, placeholder: 'HH:MM', maxLength: 5,
+          value: draft[k] != null ? draft[k] : (cfg[k] == null ? '' : String(cfg[k])),
+          onChange: (e) => setDraft((d) => ({ ...d, [k]: e.target.value })),
+          onBlur: (e) => commitClock(k, e.target.value),
+          onKeyDown: (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); commitClock(k, e.currentTarget.value); e.currentTarget.blur(); }
+            if (e.key === 'Escape') { setDraft((d) => { const n = { ...d }; delete n[k]; return n; }); e.currentTarget.blur(); }
+          },
+        }),
+      );
 
       const runBacktest = async () => {
         setBtBusy(true); setErr(null);
@@ -237,7 +264,7 @@
           '名 ｜',
           num('minScore', '最低分', '低于这个分数不买，宁缺毋滥（实测 65 以上会长期空仓）', 1),
           num('holdBuffer', '保持区', '已持有的票掉到第 topK+保持区 名以内不清仓，避免每天换仓', 1),
-          num('exitScore', '掉队线', '调仓日低于这个分数才清仓（0 关闭）；非调仓日只盯止损/追踪止盈', 1),
+          num('exitScore', '掉队线', '调仓日低于这个分数触发风控减仓（分批卖，不再清仓；0 关闭）；非调仓日只盯止损/追踪止盈', 1),
         ),
         scored.length
           ? h('div', { className: 'dst-qrank' },
@@ -325,18 +352,64 @@
           : null,
         h('div', { className: 'dst-form', style: { alignItems: 'center' } },
           /* 标签压到两个字：520px 侧栏里四个数字框要挤一行，长标签会直接挤到第二行 */
-          num('stopLossPct', '止损', '亏损到这个 % 无条件清仓（负数是亏）', 1),
+          num('stopLossPct', '止损', '亏损到这个 % 触发风控减仓（负数是亏）；每次只减一部分、留一手底仓', 1),
           h('span', { className: 'dst-note' }, '% ｜'),
-          num('trailPct', '追止', '从持仓最高价回落超过这个 % 就卖', 1),
+          num('trailPct', '追止', '从持仓最高价回落超过这个 % 触发风控减仓（分批卖，不再一次卖光）', 1),
           h('span', { className: 'dst-note' }, '% ｜'),
           num('maxDrawdownPct', '熔断', '组合从高点回撤到这个 % 当天只卖不买', 1),
           h('span', { className: 'dst-note' }, '% ｜'),
           num('maxBuysPerDay', '日限', '一天最多开几笔（防连续触发刷手续费）', 1),
           h('span', { className: 'dst-note' }, '笔'),
         ),
+        h('div', { className: 'dst-form', style: { alignItems: 'center' } },
+          num('exitCutPct', '减仓', '触发止损/追止/掉队时，只卖「可卖股数」的这个比例（%）；每次至少留 100 股底仓，不会一把卖光', 5),
+          h('span', { className: 'dst-note' }, '% ｜'),
+          num('exitStepPct', '步长', '同一只减过一次后，价格要比上次减仓价再跌这个 % 才减下一批（防阴跌天天砍）', 1),
+          h('span', { className: 'dst-note' }, '% ｜'),
+          num('exitMaxTimes', '次数', '同一只最多自动减几次；到上限后留底仓，不再自动卖（想清仓请手动）', 1),
+          h('span', { className: 'dst-note' }, '次'),
+        ),
+        /* 日内闸门（v1.16.8）：什么时候卖、什么量才卖 —— 止损不是任何时刻都卖，也不是缩量也卖 */
+        h('div', { className: 'dst-form', style: { alignItems: 'center' } },
+          clock('exitStartTime', '观察至', '几点之前量化不下任何单（买、卖都等）：开盘低开的止损，要过这个时候再看还成不成立，别砍在开盘最低点'),
+          h('span', { className: 'dst-note' }, '｜'),
+          num('exitVolRatioMin', '量比', '观察期过后，风控减仓要「当日下跌 + 量比 ≥ 这个数」才卖（放量下跌才卖；放量上涨/缩量先等，14:30 后尾盘兜底；0 = 不看量）', 0.1),
+          h('span', { className: 'dst-note' }, '｜'),
+          clock('exitForceTime', '兜底', '尾盘兜底：到这个点仍触发风控就按分批规则减，不再看方向/量比（防止缩量阴跌或上涨中途一整天不卖）'),
+        ),
+        intraday
+          ? h('div', { className: 'dst-note', style: { marginTop: '3px' } },
+              `日内闸门（现在 ${intraday.now}）：` +
+              (intraday.phase === 'watch' ? `${intraday.start} 前开盘观察期，量化不下单；` : '') +
+              (intraday.volMin > 0
+                ? `风控减仓要今日下跌且量比 ≥ ${intraday.volMin}，放量上涨不卖、缩量先等、${intraday.force} 后尾盘兜底`
+                : '风控减仓要今日下跌（量比不设下限），放量上涨不卖、触发了就按分批规则减'))
+          : null,
+        /* 大盘温度（v1.16.9）：环境标签 + 全市场涨跌家数 + 三大指数涨跌幅 */
+        intraday && intraday.market && intraday.market.ok
+          ? (() => {
+              const m = intraday.market;
+              const idx = Array.isArray(m.indices) ? m.indices : [];
+              const hint = m.regime === 'surge'
+                ? '普涨放量：放量上涨的持仓不卖，等尾盘兜底'
+                : m.regime === 'panic'
+                  ? '普跌放量：大盘本身即确认，个股缩量也可减'
+                  : '';
+              return h('div', { className: 'dst-note', style: { marginTop: '2px' } },
+                `大盘温度：${m.label}` +
+                (m.breadthPct != null ? ` · 涨 ${m.up} / 跌 ${m.down}（上涨占比 ${m.breadthPct}%）` : '') +
+                (idx.length ? ' · ' + idx.map((i) => `${i.name} ${fmtPct(i.changePct)}`).join(' ') : '') +
+                (hint ? `｜${hint}` : ''));
+            })()
+          : null,
         exits.length
           ? h('div', { className: 'dst-note', style: { marginTop: '4px' } },
-              `今天该卖：${exits.map((e) => `${e.name}（${e.why}）`).join('、')}`)
+              `今天该卖（分批减仓，不卖光）：${exits.map((e) => `${e.name} ${e.shares} 股（${e.why}）`).join('、')}` +
+              '；当天只减不加，拿回的现金不会再被买回去')
+          : null,
+        exitWaits.length
+          ? h('div', { className: 'dst-note', style: { marginTop: '4px' } },
+              `还没卖：${exitWaits.map((w) => `${w.name}（${w.why} → ${w.blocked}）`).join('、')}`)
           : null,
 
         /* ---- 第四层：执行（历史体检） ---- */
@@ -1570,4 +1643,3 @@
           : null,
       );
     }
-

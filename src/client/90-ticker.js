@@ -288,7 +288,17 @@
                       mode: tab === 'holdings' ? 'holdings' : 'watch',
                       selected, onSelect,
                       onSave: onRowSave,
-                      onRemove: (sym) => remove(sym),
+                      // 移出自选/持仓时，宿主会把这只票的预警一并删掉。有预警就先让用户确认，
+                      // 别默默清掉；没有预警不打扰。
+                      onRemove: (sym) => {
+                        const n = ((state && state.alerts) || []).filter((a) => a.symbol === sym).length;
+                        if (n > 0 && typeof confirm === 'function') {
+                          const row = positions.find((p) => p.symbol === sym);
+                          const label = (row && row.name) || sym;
+                          if (!confirm(`「${label}」还有 ${n} 条预警，移出时会一并删除（触发历史保留）。确定吗？`)) return;
+                        }
+                        remove(sym);
+                      },
                       // 自选 → 持仓：按 100 股先记上（成本留 0 之后改），跳回持仓页并选中它
                       onHold: async (sym) => {
                         await onRowSave({ symbol: sym, shares: 100 });

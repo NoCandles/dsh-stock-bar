@@ -570,7 +570,7 @@ if (!OFFLINE) {
 section('POST /items/remove');
 {
   const r = await call(ctx, '/items/remove', { method: 'POST', body: { symbol } });
-  check('删除成功', r.json.ok === true && r.json.removed === true, r.json);
+  check('删除成功', r.json.ok === true && r.json.removed === true && r.json.removedAlerts === 0, r.json);
   const st = await call(ctx, '/state');
   check('已从列表移除', !st.json.items.some((i) => i.symbol === symbol));
   const r2 = await call(ctx, '/items/remove', { method: 'POST', body: { symbol } });
@@ -1190,6 +1190,50 @@ section('策略同日去重（simStrategyFired）');
   const disk = JSON.parse(fs.readFileSync(tmp, 'utf8'));
   check('触发日落盘持久（重启不复活）', disk.simStrategyFired && disk.simStrategyFired['str2:sh600519'] === '2026-12-02',
     disk.simStrategyFired);
+  fs.rmSync(tmp, { force: true });
+}
+
+section('移出自选时联动清掉它的预警（store）');
+{
+  const tmp = path.join(os.tmpdir(), `dsh-sb-rmalert-${Date.now()}.json`);
+  const st = new PortfolioStore(tmp);
+  await st.upsert({ symbol: 'sh600118', name: '中国卫星' });
+  await st.upsert({ symbol: 'sh600519', name: '贵州茅台' });
+  await st.upsertAlert({ symbol: 'sh600118', kind: 'price', op: '>=', value: 30, name: '中国卫星' });
+  await st.upsertAlert({ symbol: 'sh600118', kind: 'price', op: '<=', value: 40, name: '中国卫星' });
+  const a3 = await st.upsertAlert({ symbol: 'sh600519', kind: 'price', op: '>=', value: 1500, name: '贵州茅台' });
+
+  // 让 3 条预警都先触发、压进待送达队列（模拟"刚弹了提醒"的状态）
+  const trig = await st.syncAlerts({ sh600118: { price: 35 }, sh600519: { price: 1600 } });
+  check('夹具：3 条预警都触发了', trig.fired.length === 3, trig.fired.length);
+  check('夹具：待送达队列里现在是 3 条', st.pendingFired.length === 3, st.pendingFired.length);
+
+  const r = await st.remove('sh600118');
+  check('remove 返回删掉的标的与预警条数', r && r.removed === true && r.removedAlerts === 2, r);
+  check('中国卫星从自选移除', !st.data.items.some((i) => i.symbol === 'sh600118'), null);
+  check('中国卫星的 2 条预警都没了', !st.data.alerts.some((a) => a.symbol === 'sh600118'), st.data.alerts.map((a) => a.symbol));
+  check('别的票（茅台）预警不受影响', st.data.alerts.some((a) => a.id === a3.id), st.data.alerts.map((a) => a.id));
+  check('待送达队列里撤掉中国卫星的、留下茅台的',
+    st.pendingFired.length === 1 && st.pendingFired[0].symbol === 'sh600519', st.pendingFired.map((e) => e.symbol));
+
+  const disk = JSON.parse(fs.readFileSync(tmp, 'utf8'));
+  check('删除已落盘（items/alerts 都没有中国卫星）',
+    !disk.items.some((i) => i.symbol === 'sh600118') && !disk.alerts.some((a) => a.symbol === 'sh600118'), null);
+  check('触发历史保留（还能回看）',
+    (disk.alertEvents || []).filter((e) => e.symbol === 'sh600118').length === 2, (disk.alertEvents || []).length);
+  const st2 = new PortfolioStore(tmp);
+  await st2.ensureLoaded();
+  check('重启后中国卫星的预警不会复活', !st2.data.alerts.some((a) => a.symbol === 'sh600118'), st2.data.alerts.map((a) => a.symbol));
+  const r2 = await st.remove('sh600118');
+  check('重复删除不报错、不再扣预警', r2.removed === false && r2.removedAlerts === 0, r2);
+
+  // 单条删预警同样撤掉它未送达的提示
+  await st.upsertAlert({ symbol: 'sh600000', kind: 'price', op: '>=', value: 5, name: '浦发银行' });
+  const a4 = st.data.alerts.find((a) => a.symbol === 'sh600000');
+  await st.syncAlerts({ sh600000: { price: 6 } });
+  check('新预警触发进入待送达', st.pendingFired.some((e) => e.id === a4.id), st.pendingFired.map((e) => e.symbol));
+  await st.removeAlert(a4.id);
+  check('removeAlert 同步撤掉未送达提示', !st.pendingFired.some((e) => e.id === a4.id), st.pendingFired.map((e) => e.id));
   fs.rmSync(tmp, { force: true });
 }
 
@@ -1946,6 +1990,91 @@ section('量化 tick：失败只等 60 秒，成功才占满 3 分钟窗口');
   check('失败分支用 GAP - RETRY 把下一次提前', /quantPlanAt = Date\.now\(\) - QUANT_PLAN_GAP_MS \+ QUANT_RETRY_MS/.test(src));
 }
 
+section('量化面板 /quant/state：模拟盘持仓要算持有天数（回归：tradingDaysBetween 漏 import）');
+{
+  // 1.16.4 把 simHeldDays 改成数交易日，却忘了从 quant.js import tradingDaysBetween：
+  // 模拟盘只要有持仓，退出检查就会抛 ReferenceError，面板整块加载失败。
+  // 这里用打桩日 K 真跑一遍 /quant/state，让 simHeldDays 走到。
+  const realFetch = globalThis.fetch;
+  const rows = [];
+  for (let i = 0; i < 80; i++) {
+    const d = new Date(Date.UTC(2026, 3, 1) + i * 86400000).toISOString().slice(0, 10);
+    const px = (10 + i * 0.1).toFixed(2);
+    rows.push([d, px, px, px, px, 10000 + i, 1e6, 1, 1, 1, 1].join(','));
+  }
+  globalThis.fetch = async (u) => {
+    if (String(u).includes('kline')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: { name: '测试标的', klines: rows } }) };
+    }
+    throw new Error('stub: 只允许 K 线请求');
+  };
+  // 先造一笔模拟盘持仓：只有账上有持仓，退出检查才会调用 simHeldDays
+  const sb = await call(ctx, '/sim/save', {
+    method: 'POST',
+    body: { symbol: 'sh515050', side: 'buy', price: 0.61, shares: 1000, fee: 5, date: '2026-11-28' },
+  });
+  check('先造一笔模拟盘持仓', !!(sb.json && sb.json.ok === true), sb.json && sb.json.error);
+  const q = await call(ctx, '/quant/state');
+  check('/quant/state 不抛 ReferenceError 且返回 ok',
+    !!(q.json && q.json.ok === true) && !/tradingDaysBetween/.test(JSON.stringify(q.json || {})),
+    q.json && (q.json.error || q.json.ok));
+  check('返回里有打分与持仓/目标', Array.isArray(q.json?.scored) && Array.isArray(q.json?.targets ?? []),
+    q.json ? Object.keys(q.json) : null);
+  check('/quant/state 带出分批减仓的 exits 与 exitWaits（v1.16.7）',
+    Array.isArray(q.json?.exits) && Array.isArray(q.json?.exitWaits),
+    q.json ? { exits: q.json.exits, exitWaits: q.json.exitWaits } : null);
+  check('exits 每笔股数都是整手、> 0（分批减仓计划）',
+    (q.json?.exits || []).every((e) => Number.isInteger(e.shares) && e.shares > 0 && e.shares % 100 === 0),
+    q.json && q.json.exits);
+  check('/quant/state 带出日内闸门体检 intraday（v1.16.8）',
+    !!(q.json?.intraday && /^\d{2}:\d{2}$/.test(q.json.intraday.now || '')
+      && ['watch', 'confirm', 'force'].includes(q.json.intraday.phase)
+      && q.json.intraday.start === '10:30' && q.json.intraday.force === '14:30' && q.json.intraday.volMin === 1),
+    q.json && q.json.intraday);
+  check('/quant/state 的 intraday 带大盘温度快照 market（v1.16.9：取不到指数行情也要有对象，不拖垮面板）',
+    !!(q.json?.intraday?.market && typeof q.json.intraday.market === 'object'
+      && typeof q.json.intraday.market.regime === 'string' && typeof q.json.intraday.market.label === 'string'
+      && Array.isArray(q.json.intraday.market.indices)),
+    q.json && q.json.intraday && q.json.intraday.market);
+  globalThis.fetch = realFetch;
+}
+
+section('日内卖出闸门（v1.16.8）：开盘观察期不卖、放量才卖、尾盘兜底');
+{
+  const src = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8');
+  const qsrc = fs.readFileSync(new URL('../lib/quant.js', import.meta.url), 'utf8');
+  check('quantPlan 里风控卖单先过 exitTimingGate（带实时量比 volRatio + 当日涨跌 changePct + 大盘温度 market）',
+    /exitTimingGate\(\{ now: nowClock, volRatio: gq\.volRatio, changePct: gq\.changePct, market, cfg \}\)/.test(src));
+  check('被闸门拦下的带 gate 阶段写进 exitWaits（界面要说清为什么还没卖）',
+    /exitWaits\.push\(\{ symbol: p\.symbol, name: p\.name, why, blocked: gate\.wait, gate: gate\.phase \}\)/.test(src));
+  check('被闸门/风控冻住的标的不交给 planOrders 调仓（否则再平衡会越过闸门整只清掉）——v1.16.10 起用 frozen 集合，exits + exitWaits 全冻',
+    /const riskFrozen = new Set\(\[\.\.\.exitWaits\.map\(\(w\) => w\.symbol\), \.\.\.exits\.map\(\(e\) => e\.symbol\)\]\)/.test(src)
+    && /targets,\n\s*positions: planPositions,\n\s*frozen: riskFrozen,/.test(src)
+    && /if \(frozenSet\.has\(t\.symbol\)\) continue;/.test(qsrc)
+    && /if \(frozenSet\.has\(sym\)\) continue;/.test(qsrc));
+  check('模拟盘持仓也把 highWater 喂给 exitSignal（v1.16.10：追踪止盈在模拟盘能触发）',
+    /highWaterOf\(\{[\s\S]{0,260}prev: simHw\[p\.symbol\] && simHw\[p\.symbol\]\.highWater/.test(src)
+    && /const why = exitSignal\(\{ \.\.\.p, highWater: hw, heldDays \}, scoredBySym, exitCfg\);/.test(src));
+  check('模拟盘把 heldDays 传给 planOrders（v1.16.10：最短持有期不换仓生效）',
+    /const planPositions = acc\.positions\.map\(\(p\) => \(\{[\s\S]{0,200}heldDays:/.test(src));
+  check('模拟盘持仓高点每轮刷新并落盘 settings.simHighWater（v1.16.10）',
+    /await s\.patchSettings\(\{ simHighWater: nextHw \}\)/.test(src)
+    && src.indexOf('quant 模拟盘刷新持仓高点') < src.indexOf('plan = await quantPlan(s, cfg);'));
+  check('模拟盘调仓买单受单日笔数上限约束（v1.16.10：与回测同一口径）',
+    /const buyCap = isRebalanceDay\s*\n\s*\? Math\.max\(cfg\.maxBuysPerDay, cfg\.rebalanceBuys\)\s*\n\s*: cfg\.maxBuysPerDay;/.test(src)
+    && /const buysLeft = \(\) => buyCap - simBuysToday\('quant'\);/.test(src)
+    && /if \(buys >= buysLeft\(\)\)/.test(src));
+  check('开盘观察期内买卖单都推迟（orders 清空并写 note）',
+    /if \(inWatch\) \{[\s\S]{0,600}orders\.sells = \[\];[\s\S]{0,120}orders\.buys = \[\];/.test(src));
+  check('quantPlan 的时刻来自北京时区 marketStatus（不是裸本地时间）',
+    /nowClock = typeof opts\.now === 'string' && parseClock\(opts\.now\) != null[\s\S]{0,200}marketStatus\(/.test(src));
+  check('模拟盘 tick 入口 runQuantTick 调 quantPlan（计划/回测/调仓共用）',
+    /async function runQuantTick\(\)/.test(src) && (src.match(/await quantPlan\(/g) || []).length >= 4);
+  check('quant.js 默认配置包含闸门三参数', /exitStartTime: '10:30'/.test(qsrc) && /exitVolRatioMin: 1/.test(qsrc) && /exitForceTime: '14:30'/.test(qsrc));
+  check('normalizeCfg 对尾盘兜底早于观察期做了兜底（取后者）',
+    /if \(parseClock\(out\.exitForceTime\) < parseClock\(out\.exitStartTime\)\) out\.exitForceTime = out\.exitStartTime;/.test(qsrc));
+}
+
 section('本地日 K 缓存：上游断了也能出图（打桩，不依赖网络）');
 {
   const realFetch = globalThis.fetch;
@@ -1970,8 +2099,15 @@ section('本地日 K 缓存：上游断了也能出图（打桩，不依赖网�
   check('联网时正常取到日 K', first.json.ok === true && first.json.candles.length >= 26, first.json.error || first.json.candles?.length);
   check('联网结果不是 stale', !first.json.stale || first.json.stale === false, first.json.stale);
 
-  await new Promise((r) => setTimeout(r, 80)); // 等串行写盘落完
-  const disk = fs.existsSync(diskFile) ? JSON.parse(fs.readFileSync(diskFile, 'utf8')) : null;
+  // 等串行写盘落完（异步落盘；固定 80ms 在机器忙时会偶发没写完，改成轮询最多 3 秒）
+  let disk = null;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    try {
+      disk = fs.existsSync(diskFile) ? JSON.parse(fs.readFileSync(diskFile, 'utf8')) : null;
+    } catch { disk = null; }
+    if (disk && disk.symbols && disk.symbols[sym]) break;
+  }
   check('够长的日 K 落进了磁盘缓存', !!(disk && disk.symbols && disk.symbols[sym]
     && Array.isArray(disk.symbols[sym].candles) && disk.symbols[sym].candles.length >= 26),
     disk ? Object.keys(disk.symbols || {}) : 'no file');
@@ -2004,6 +2140,52 @@ section('卸载');
 {
   for (const e of ctx.effects) if (typeof e.disposer === 'function') e.disposer();
   check('卸载后路由全部注销', ctx.routes.size === 0, [...ctx.routes.keys()]);
+}
+
+section('方向过滤 + 大盘温度（v1.16.9）：放量上涨不卖、普跌放量也确认、面板显示大盘温度');
+{
+  const src = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8');
+  check('大盘温度来自三大指数行情：quotesFor(MARKET_INDEXES) → marketTemperature(MARKET_INDEXES.map(...))',
+    /const idxQuotes = await quotesFor\(MARKET_INDEXES\)/.test(src)
+    && /market = marketTemperature\(MARKET_INDEXES\.map\(\(it\) => \(\{ \.\.\.it, \.\.\.\(idxQuotes\.get\(it\.symbol\) \|\| \{\}\) \}\)\)\)/.test(src));
+  check('三大指数常量：上证指数 sh000001 / 深证成指 sz399001 / 创业板指 sz399006',
+    /symbol: 'sh000001', name: '上证指数'/.test(src) && /symbol: 'sz399001', name: '深证成指'/.test(src)
+    && /symbol: 'sz399006', name: '创业板指'/.test(src));
+  check('取大盘温度包在 try/catch 里：指数行情失败/抛错不影响闸门',
+    /try \{[\s\S]{0,400}market = marketTemperature\([\s\S]{0,200}\} catch \{\s*\n\s*market = null;\s*\n\s*\}/.test(src));
+  check('intraday 带出大盘温度快照 market',
+    /intraday: \{[\s\S]{0,700}volMin: cfg\.exitVolRatioMin,\s*\n\s*\/\* 大盘温度（v1\.16\.9）[^\n]*\*\/\s*\n\s*market,/.test(src));
+  const psrc = fs.readFileSync(new URL('../lib/providers.js', import.meta.url), 'utf8');
+  check('东财行情请求带 f104/f105/f106（指数覆盖市场的涨/跌/平家数）',
+    /'f104', 'f105', 'f106'/.test(psrc));
+  check('uniqueQuote 映射 upCount/downCount/flatCount（个股为 \'-\' → null，不造假 0）',
+    /upCount: num\(row\.f104\)/.test(psrc) && /downCount: num\(row\.f105\)/.test(psrc) && /flatCount: num\(row\.f106\)/.test(psrc));
+  const csrc = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
+  check('面板渲染大盘温度：环境标签 + 涨跌家数/上涨占比 + 三大指数涨跌幅',
+    /大盘温度：\$\{m\.label\}/.test(csrc) && /上涨占比/.test(csrc) && /fmtPct\(i\.changePct\)/.test(csrc));
+  check('面板日内闸门说明包含方向过滤：今日下跌且量比 ≥ / 放量上涨不卖',
+    /风控减仓要今日下跌且量比 ≥ \$\{intraday\.volMin\}，放量上涨不卖、缩量先等/.test(csrc)
+    && /风控减仓要今日下跌（量比不设下限），放量上涨不卖/.test(csrc));
+  check('lib/client.js 已重建（含新文案，不是旧构建）', /大盘温度：/.test(csrc) && csrc.length > 400000);
+}
+
+section('原子写盘并发排队（v1.16.9 修复）：多笔 save 同时调用不抢 tmp、不报 ENOENT');
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-stock-bar-save-'));
+  const st = new PortfolioStore(path.join(dir, 'portfolio.json'));
+  st.data.items.push({ symbol: 'sh510300', code: '510300', market: 1, name: '沪深300ETF', shares: 0, cost: 0, watch: true });
+  const results = await Promise.allSettled([st.save(), st.save(), st.save(), st.save(), st.save()]);
+  check('并发 5 笔 save 全部成功、无 ENOENT rename 竞态',
+    results.every((r) => r.status === 'fulfilled'),
+    results.map((r) => r.status + (r.reason ? ':' + (r.reason.code || r.reason.message) : '')));
+  const disk = JSON.parse(fs.readFileSync(st.file, 'utf8'));
+  check('并发 save 之后落盘仍是完整 JSON（含刚才加的那只 ETF）', disk.items.some((i) => i.symbol === 'sh510300'));
+  check('并发 save 后目录没有遗留 tmp 临时文件', fs.readdirSync(dir).every((f) => !f.includes('.tmp-')), fs.readdirSync(dir));
+  st.data.items.push({ symbol: 'sh518880', code: '518880', market: 1, name: '黄金ETF', shares: 0, cost: 0, watch: true });
+  const after = await st.save();
+  check('排空后再 save 照常工作（_writing 已清空）且写入最新数据',
+    after === st.file && JSON.parse(fs.readFileSync(st.file, 'utf8')).items.some((i) => i.symbol === 'sh518880'));
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 /* ---------------- 收尾 ---------------- */

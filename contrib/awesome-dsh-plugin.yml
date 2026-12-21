@@ -9,7 +9,7 @@
 # - README 由脚本生成，**不要**手工编辑它们，只加这一个文件。
 # - 仓库需要创建满 1 天才会通过 CI 的 repo-age 检查。
 # - url 必须与仓库地址完全一致。
-# - 描述更新时保持与 README 的功能列表一致；同花顺联动属于本地定制，不写进这里。
+# - 描述更新时保持与 README 的功能列表一致。
 
 url: https://github.com/NoCandles/dsh-stock-bar
 name: NoCandles/dsh-stock-bar

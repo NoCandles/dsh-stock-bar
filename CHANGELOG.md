@@ -1,5 +1,54 @@
 # 更新日志
 
+## 1.16.6（2026-12-21）
+
+> 说明：本版把几批量化与界面改动合并为一次正式发布，版本号统一为 **1.16.6**。
+
+### 风控卖出分批减仓
+
+- **改进：量化风控卖出改成「分批减仓」，不再一触发就清仓**（用户要求：卖可以但不要卖完、适当降低仓位、留点现金）。`exitSignal` 仍只回答「该不该走」（止损 / 追踪止盈 / 评分掉队），真正卖多少由新的纯函数 `planExitCut`（`lib/quant.js`）决定：每次只卖可卖股数的 `exitCutPct`%（默认 50%，向下取整到整手），**至少留 100 股底仓**（就算比例设成 100% 也不会卖光；不足一手/减不出一手就不卖）；同一只票第一次触发后，价格还要比上次减仓价再跌 `exitStepPct`%（默认 8%）才允许减下一批；最多自动减 `exitMaxTimes` 次（默认 3 次），之后只留底仓、不再自动卖；`exitCutPct=0` 表示只提示不下单。三个参数都能在量化面板「风控」行新加的「减仓 / 步长 / 次数」三个输入里改（`normalizeCfg` 做范围校正：0~100 / 0.1~50 / 1~20）。
+- **状态落盘**：模拟盘新增 `settings.simExitState`，形状 `{ 标的: { times, lastPrice } }`；只保留还在持仓里的标的（清仓后再买回算新一轮，次数与减仓价重新算）。`planOrders` 的 `mustSell` 改成只卖这一批这么多股（整手取整），不再强制清仓。
+- **风控减仓当天只减不加**：某一轮真的报出了风控减仓（`exits` 成交），当天后面的调仓买单全部跳过，拿回的现金当天不会再被再平衡买回去（模拟盘会给被跳过的买单记一条 skip 决策）；**下个调仓日照常按目标权重再平衡**。
+- **界面上能看到**：量化面板 `exits` 的行改成「今天该卖（分批减仓，不卖光）：名字 N 股（原因）」，并提示当天只减不加；被挡住没卖的（减不出一手 / 步长没到 / 次数用完 / T+1 冻结）放进新增的 `exitWaits`，逐条写明原因；`GET /quant/state` 返回 `exits` 与 `exitWaits`。
+
+### 日内时点 + 量能闸门
+
+- **改进：量化风控卖出看「当天什么时候卖 + 什么量才卖」**（用户要求：开盘低开触发止损不能马上卖，10:30 后再看还成不成立；11 点后已拉回就不割；也要看成交量，放量下跌才卖）。新增纯函数 `exitTimingGate({ now, volRatio, cfg })`（`lib/quant.js`）→ `{ allow, phase: 'watch'|'confirm'|'force', wait, label }`，只对**风控卖出**（止损 / 追踪止盈 / 评分掉队）生效；回测只有日 K，不接闸门。三个新参数都在量化面板「风控」区新增的一行里改：
+  - `exitStartTime`（默认 `10:30`）**开盘观察期**：这个时刻之前量化**不下任何单**（买卖都等，调仓也推迟）；观察期一过，下一次 tick 重新体检，拉回没触发就不再卖。
+  - `exitVolRatioMin`（默认 `1`）**量能确认**：观察期过后，风控减仓还要实时**量比 ≥ 这个数**才卖（放量下跌才卖，缩量先等）；量比缺失不拿缺数据当理由拦单；设 `0` = 不看量。
+  - `exitForceTime`（默认 `14:30`）**尾盘兜底**：到这个点仍触发风控就按分批规则减仓、不再看量。`normalizeCfg` 把时点归一化成 `HH:MM` 并钳到 `09:30~15:00`，尾盘兜底早于观察期时取观察期。
+- **宿主接线（`lib/index.js` 的 `quantPlan`）**：用 `marketStatus(...).shanghai` 取北京时间 `HH:MM`；`exits` 循环里先过 `exitTimingGate`（取实时 `volRatio`），拦下的写进 `exitWaits`（带 `gate: 'watch'|'confirm'`），面板自动显示「还没卖：… → 缩量等待：量比 0.8 < 1，到 14:30 仍不足就尾盘兜底」。被闸门拦住的标的从 `planOrders` 的 `targets`/`positions` 里剔除——否则再平衡会按目标权重把它整只清掉，比原计划的分批减仓更狠。开盘观察期内把 `orders.sells` / `orders.buys` 清空并写 note。
+- **口径提醒**：`exitTimingGate` 的时刻无法解析时按观察期处理（宁可不卖）；它不改变「卖多少」（仍是分批减仓：至少留 100 股底仓）。默认参数下，观察期 10:30 前不下单、10:30 后放量才卖、14:30 后兜底。
+
+### 方向过滤 + 大盘温度、原子写盘并发排队
+
+- **修复：并发保存 `portfolio.json` 偶发 ENOENT**（`rename portfolio.json.tmp-<pid> → portfolio.json`）。`PortfolioStore.save()`（`lib/store.js`）旧写法用 `_writing` 想串行化，但挡不住 3 笔及以上同时到达：两笔会同时写同一个临时文件，先完成的 rename 把 tmp 拿走，后一笔就报 ENOENT。现在 `save()` 用 promise 链真正串行排队：每笔接在上一笔末尾（上一笔失败也继续写最新数据），排空后只清自己那一节尾巴引用；原子写盘方式与临时文件名不变。`verify.mjs` 的磁盘缓存一段把固定睡眠改成轮询最多 3 秒。
+- **改进：量化风控卖出加「方向过滤」——放量上涨不卖，放量下跌才确认卖**。`exitTimingGate({ now, volRatio, changePct, market, cfg })`（`lib/quant.js` 纯函数）在观察期之后、量能确认之前新增方向检查：`changePct ≥ 0`（当日上涨或平盘）→ `allow:false`（`label:'上涨不卖'` / `'平盘不卖'`），**不管量比多大**；`changePct < 0` 才进入量比确认；到 `exitForceTime`（默认 14:30）尾盘兜底**不再看方向与量比**；`changePct` 缺失时不拿缺数据拦单；`exitVolRatioMin=0` 只关「量」这一项、方向过滤仍生效（要连方向一起关，把 `exitForceTime` 设成 `exitStartTime` 即可让兜底立即生效）。被方向拦下的同样进 `exitWaits`（带 `gate:'confirm'`），仍由 `gateFrozen` 从 `planOrders` 的 targets/positions 里剔除。只作用于风控卖出；调仓（目标权重差）与买入逻辑不变，回测只有日 K 不走闸门。
+- **新增：大盘温度 `marketTemperature(rows)`（`lib/quant.js` 纯函数）** → `{ ok, regime:'surge'|'panic'|'mixed', label, breadthPct, up, down, flat, avgChangePct, avgVolRatio, volUp, indices }`。涨跌家数来自东财指数行 `f104/f105/f106`（`lib/providers.js` 的 `QUOTE_FIELDS` 新增，`uniqueQuote` 映射为 `upCount/downCount/flatCount`，个股行为 `null`）：**只累加 `sh000001`（沪市全市场）+ `sz399001`（深市全市场）**，创业板指 / 沪深300 是子集，再加就重复计数。环境口径：主要指数全涨（≥2 个）且上涨家数占比 ≥ 65% → `surge`（普涨）；全跌且占比 ≤ 35% → `panic`（普跌）；其余 `mixed`（分化）；只拿到 1 个指数时不硬判普涨/普跌。量能：指数平均量比 ≥ 1 → `volUp:true`，缺失 → `null`。`label`：普涨放量 / 普涨（缩量）/ 普涨 / 普跌放量 / 普跌（缩量）/ 普跌 / 分化 / 暂无数据。
+- **宿主接线（`lib/index.js` 的 `quantPlan`）**：新增模块常量 `MARKET_INDEXES`（上证指数 sh000001 / 深证成指 sz399001 / 创业板指 sz399006）；每次出计划都 `quotesFor(MARKET_INDEXES)` → `marketTemperature(...)`，包在 try/catch 里（取不到指数行情 `market=null`，不拖垮计划）；`exitTimingGate` 多传 `changePct: gq.changePct`（实时个股涨跌幅）与 `market`；返回值 `intraday` 多带 `market`。
+- **闸门 × 大盘温度**：`regime === 'panic'` 且 `market.volUp !== false`（普跌放量）→ 个股量比不足也放行；普跌但指数缩量（`volUp === false`）不放宽；普涨时方向过滤已把上涨的挡住，当日仍放量下跌的弱势股照常卖；**方向过滤优先于大盘放宽**。
+- **界面上能看到**：量化面板风控区量比 / 兜底 tooltip 改为说明「当日下跌 + 量比」与「尾盘不看方向/量比」；日内闸门说明改为「日内闸门（现在 10:45）：风控减仓要今日下跌且量比 ≥ 1，放量上涨不卖、缩量先等、14:30 后尾盘兜底」；量比下限 0 时显示「风控减仓要今日下跌（量比不设下限）…」。下面多一行「大盘温度：普涨放量 · 涨 3700 / 跌 1320（上涨占比 73.7%） · 上证指数 +0.85% 深证成指 +1.25% 创业板指 +2.10%｜普涨放量：放量上涨的持仓不卖，等尾盘兜底」；普跌放量时提示「普跌放量：大盘本身即确认，个股缩量也可减」；分化只显示标签/家数/指数不给提示；`ok:false` 不显示这一行。
+
+### 模拟盘四项口径对齐修复
+
+- **修复：模拟盘追踪止盈从未生效**。`exitSignal` 的 `trailPct`（默认 10%）依赖「持有期最高价」`highWater`，但模拟盘持仓没有这个字段（恒为 `undefined/0`），所以模拟盘的追踪止盈线永远不触发。现在：
+  - 新增纯函数 `highWaterOf({ prev, prevSince, since, cost, price })`（`lib/quant.js`）：**同一轮持仓**（`since` 与旧记录相等）在旧水位与现价里取高、只涨不跌；**换了一轮**（清仓后再买回，`since` 变了）不沿用上一轮高点，以 `max(成本, 现价)` 重新起步；取不到价但有同一轮旧水位时保留旧值；结果保留 4 位小数，无数据返回 `0`。
+  - 新增 `settings.simHighWater`（`lib/store.js` 的 `DEFAULT_SETTINGS` + `coerceSetting` → `normalizeSimHighWater`，只留正数、4 位小数、`since` 非 8 位日键置空）。`runQuantTick` 在每个 tick 的 `quantPlan` **之前**按实时价刷新并 `patchSettings({ simHighWater })` 落盘（键/值没变就不写盘；无持仓时清空旧表）；`quantPlan` 把 `highWaterOf(...)` 的结果连同 `heldDays` 一起喂给 `exitSignal({ ...p, highWater: hw, heldDays })`。模拟盘历史最高价从本版起才记录：升级后第一轮以 `max(成本, 现价)` 起步（拿不到升级前的历史最高，不会凭空伪造）。
+  - 口径提醒：模拟盘追踪止盈公式为 `现价 ≤ 水位 × (1 − trailPct/100)`，但模拟盘水位只能从本版上线后的首个 tick 起算。
+- **修复：触发风控的票会被再平衡「减仓 / 整只清掉 / 又买回来」**。`planOrders` 新增 `frozen` 参数（`lib/quant.js`）：冻结的标的既不按目标权重减仓、也不因排名掉出保持区被整只清掉，自己的 `mustSell` 分批卖单照发（先卖后买、逐只先卖的老顺序不变）。`quantPlan` 的冻结集合 `riskFrozen` = `exits`（已生成分批卖单的）+ `exitWaits`（被闸门 / T+1 / 减仓步长 / 减不出一手拦下的）**全部**风控票，`positions` 全量传给 `planOrders` 并带 `heldDays`。修掉的两个具体洞：① `exits` 里的票被 `mustSell` 分支 `held.delete` 之后，第 2 步按目标权重的买单又把它买回来；② 被 `planExitCut` 步长 / 最小金额 / T+1 拦下（不带 `gate`）的票没冻结，再平衡照常减它的仓甚至清仓，越过风控闸门。
+- **修复：最短持有期 `minHoldDays`（默认 3 个交易日）对 `planOrders` 不生效、`tooYoung` 永远用不上**。模拟盘 `simHeldDays` 按建仓日 `simOpenDate` 数交易日；`quantPlan` 的 `heldDaysOf` 把 `heldDays` 同时传给 `exitSignal`（评分掉队）与 `planOrders`（`minHoldDays` 不因换仓卖出；止损不受此限）。`planOrders` 的 `tooYoung` 只对「带了 `heldDays` 且小于 `minHoldDays`」的持仓生效，没带 `heldDays` 的旧调用方不受影响。
+- **修复：量化面板加载失败 `tradingDaysBetween is not defined`**。1.16.4 把模拟盘 `simHeldDays` 改成数交易日，却漏了在 `lib/index.js` 从 `./quant.js` 导入 `tradingDaysBetween`，模拟盘只要有持仓，`GET /quant/state` 的退出检查就抛 `ReferenceError`。已补上导入。
+- **已知边界**：`settings.simHighWater` 是新增设置键，DSH 宿主热加载后若旧进程内存里 `DEFAULT_SETTINGS` 没有它，`patchSettings` 会忽略（已在 `lib/store.js` 加入并写进 `coerceSetting`）；重启插件/宿主后生效。
+
+### 移出自选后清理预警 + 删除前确认
+
+- **修复：移出自选/持仓后，这只票的预警还在后台监控、还在弹提醒**（用户反馈「自选里没有中国卫星了为什么还在提醒」）。现在 `PortfolioStore.remove(symbol)` 删标的时一并清掉它的预警：`alerts` 里同 symbol 的全删、`pendingFired` 里还没送达客户端的提示也撤掉，触发历史 `alertEvents` 保留不删；返回 `{ removed, removedAlerts }`，`POST /items/remove` 响应多带 `removedAlerts`。`removeAlert(id)` 单独删一条预警时也顺手清掉它在 `pendingFired` 里的提示。
+- **改进：删有预警的票之前先确认**。客户端 `QuoteTable` 的 ✕（自选页「移出自选」/ 持仓页「从持仓里移除」共用同一个 `onRemove`）在 `state.alerts` 里有这只票时先 `window.confirm`，文案写明股票名、预警条数和「移出时会一并删除（触发历史保留）」；点取消就不发请求、票和预警都还在；没有预警的票照旧直接删、不弹框。
+
+### 自检
+
+- **自检**：`verify.mjs --offline` 486、`verify-client.mjs` 1195、`verify-analysis.mjs` 187、`verify-quant.mjs` 364，**离线合计 2232 条全绿**；`build-client --check` 通过（客户端重建 12 片段 / 8883 行）。`verify-live.mjs` 需本机 DSH 在跑，本次未在线跑。
+
 ## 1.16.4（2026-12-15）
 
 - **修复：量化调仓日「看起来固定在周几 / 迟迟不自动调仓」**。用户反馈量化不按「每 5 个交易日」动手。查下来是三层叠加：① 宿主 `runQuantTick` 用「自然日 × 0.7」折算交易日，7 × 0.7 = 4.9 < 5，每 5 个交易日被拖成 6 天，跨个周末体感就是固定在周初；② 调仓日只要闸门放行就 `fired++`，`lastRun` 在 0 笔成交时也照样盖成当天（这个账户里 `lastRun: '20261210'` 就是这么来的——那天量化一条决策都没有），下一轮倒计时被一个空的「已调仓」卡住；③ 非调仓日只跳过买入计划，评分掉队单照卖，所以看起来天天在调仓、却没有按周期换仓。

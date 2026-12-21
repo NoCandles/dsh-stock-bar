@@ -14,9 +14,12 @@ import {
   factorsAt, scoreUniverse, describeScore, FACTOR_DEFS, DEFAULT_WEIGHTS, MIN_BARS,
   DEFAULT_QUANT_CFG, normalizeCfg, DEFAULT_UNIVERSE,
   riskState, checkBuy, targetWeights, targetWeightsDetail, exitSignal, planOrders,
+  planExitCut, normalizeExitState, pruneExitState,
+  exitTimingGate, marketTemperature, parseClock, normalizeClock,
   etfTag, pickRandomUniverse, ETF_TAG,
   normalizeOverlay, reviewMetrics,
   backtest, tradingDaysBetween, rebalanceSchedule,
+  highWaterOf, normalizeSimHighWater,
 } from '../lib/quant.js';
 
 let pass = 0;
@@ -731,6 +734,448 @@ section('调仓日：按交易日计，旧版「空调仓日」不算数');
   check('间隔夹到 1~60，非法值按默认 5', clamped.every === 60 && rebalanceSchedule({ lastRun: '', every: 'x', today: '20261215' }).every === 5, clamped.every);
   const badToday = rebalanceSchedule({ lastRun: '', every: 5, today: '2026x' });
   check('today 非法回退真实日期且不炸', badToday.due === true && /^\d{8}$/.test(badToday.next), badToday);
+}
+
+section('v1.16.7 分批减仓：planExitCut / 状态归整 / 回测');
+{
+  const c = normalizeCfg({});
+  check('默认参数：每次减 50% / 步长 8% / 最多 3 次',
+    c.exitCutPct === 50 && c.exitStepPct === 8 && c.exitMaxTimes === 3,
+    { exitCutPct: c.exitCutPct, exitStepPct: c.exitStepPct, exitMaxTimes: c.exitMaxTimes });
+  check('减仓比例夹在 0~100', normalizeCfg({ exitCutPct: 150 }).exitCutPct === 100
+    && normalizeCfg({ exitCutPct: -5 }).exitCutPct === 0);
+  check('步长夹在 0.1~50', normalizeCfg({ exitStepPct: 0 }).exitStepPct === 0.1
+    && normalizeCfg({ exitStepPct: 99 }).exitStepPct === 50);
+  check('次数夹在 1~20', normalizeCfg({ exitMaxTimes: 0 }).exitMaxTimes === 1
+    && normalizeCfg({ exitMaxTimes: 99 }).exitMaxTimes === 20);
+
+  const r1 = planExitCut({ shares: 10000, price: 1.2, state: undefined, cfg: c });
+  check('第一次触发：10000 股按 50% 减 5000 股', r1.shares === 5000 && r1.blocked === '', r1);
+  check('planExitCut 返回下一批状态 {times:1,lastPrice:1.2}',
+    r1.next && r1.next.times === 1 && r1.next.lastPrice === 1.2, r1.next);
+
+  const r100 = planExitCut({ shares: 100, price: 1, state: null, cfg: c });
+  check('只剩一手（100 股）：减不出一手就不卖', r100.shares === 0 && /减不出一手/.test(r100.blocked), r100);
+  const r200 = planExitCut({ shares: 200, price: 1, cfg: c });
+  check('200 股按 50% 卖 100 股，正好留一手', r200.shares === 100 && r200.next.times === 1, r200);
+
+  let allCutLeft = true;
+  for (const have of [100, 200, 300, 500, 1000, 1500, 9900]) {
+    const r = planExitCut({ shares: have, price: 1, cfg: { ...c, exitCutPct: 100 } });
+    if (r.shares !== 0 && !(r.shares % 100 === 0 && r.shares <= have - 100)) allCutLeft = false;
+  }
+  check('就算减仓比例设 100% 也永远至少留 100 股（不卖完）', allCutLeft);
+  check('不足一手时不卖', planExitCut({ shares: 99, price: 1, cfg: c }).shares === 0);
+
+  const st1 = { times: 1, lastPrice: 1 };
+  const w1 = planExitCut({ shares: 10000, price: 0.95, state: st1, cfg: c });
+  check('减过一次后：价格没再跌够 8% 就不减下一批', w1.shares === 0 && /要再跌 8%/.test(w1.blocked), w1);
+  const w2 = planExitCut({ shares: 10000, price: 0.921, state: st1, cfg: c });
+  check('再跌 7.9% 仍不够步长', w2.shares === 0, w2);
+  const ok2 = planExitCut({ shares: 10000, price: 0.92, state: st1, cfg: c });
+  check('再跌到 −8% 正好够步长 → 减第二批', ok2.shares === 5000 && ok2.next.times === 2 && ok2.next.lastPrice === 0.92, ok2);
+
+  const maxed = planExitCut({ shares: 10000, price: 0.5, state: { times: 3, lastPrice: 2 }, cfg: c });
+  check('减满 3 次后不再自动卖（留底仓）', maxed.shares === 0 && /上限 3 次/.test(maxed.blocked), maxed);
+  const off = planExitCut({ shares: 10000, price: 1, cfg: { ...c, exitCutPct: 0 } });
+  check('减仓比例=0：只提示不下单', off.shares === 0 && /只提示/.test(off.blocked), off);
+
+  /* 状态归整 */
+  const st = normalizeExitState({
+    A: { times: 2.9, lastPrice: 1.23456 }, B: { times: 0, lastPrice: 0 },
+    C: { times: 0, lastPrice: 0.5 }, D: null, E: { times: -1, lastPrice: -2 },
+  });
+  check('状态归整：times 取整、lastPrice 保留 4 位', st.A.times === 2 && st.A.lastPrice === 1.2346, st.A);
+  check('全零 / 坏状态丢掉', !st.B && !st.E && !st.D);
+  check('只有 lastPrice 没次数的保留', st.C && st.C.times === 0 && st.C.lastPrice === 0.5);
+  check('坏输入不炸', Object.keys(normalizeExitState(null)).length === 0 && Object.keys(normalizeExitState('x')).length === 0);
+  const pruned = pruneExitState({ A: { times: 1, lastPrice: 1 }, B: { times: 2, lastPrice: 2 } }, ['A']);
+  check('清仓/不在持仓里的标的状态剪掉', Object.keys(pruned).join(',') === 'A', Object.keys(pruned));
+  check('pruneExitState 传 Set 也行', Object.keys(pruneExitState({ A: { times: 1, lastPrice: 1 } }, new Set(['A']))).join(',') === 'A');
+
+  /* planOrders 的 mustSell 只卖这一批，不再整只清仓 */
+  const po = planOrders({
+    targets: [], positions: [{ symbol: 'A', shares: 5000, price: 1 }],
+    mustSell: [{ symbol: 'A', shares: 2000, why: '止损：x' }],
+    scored: [], totalAssets: 6000, cash: 1000, cfg: c, rebalance: false,
+  });
+  check('planOrders 的 mustSell 只卖这一批（带 exit 标记）',
+    po.sells.length === 1 && po.sells[0].shares === 2000 && po.sells[0].exit === true, po.sells);
+
+  /* 崩盘行情回测：先涨后连续下跌 2%/天，触发追踪止盈/止损 → 分批减仓而不是清仓 */
+  const crash = new Map();
+  for (let k = 0; k < 6; k++) {
+    const slope = 0.5 + k * 0.2;
+    const arr = makeCandles(80).map((cd, i) => {
+      const close = i < 40 ? 100 + (i + 1) * slope : (100 + 40 * slope) * Math.pow(0.98, i - 39);
+      return { ...cd, close, open: close - 0.5, high: close + 1, low: close - 1 };
+    });
+    crash.set(`S${k}`, arr);
+  }
+  const cr = backtest({ candlesBySym: crash, cfg: normalizeCfg({ minScore: 0 }), initialCash: 1000000 });
+  check('崩盘行情回测跑通', cr.ok === true, cr.error);
+  const riskSell = (t) => t.side === 'sell' && /^(止损|追踪止盈)/.test(t.why || '');
+  const exitSells = cr.trades.filter(riskSell);
+  check('崩盘行情确实触发了风控卖出', exitSells.length > 0, exitSells.length);
+
+  const hold = new Map();
+  let leftEnough = true, partialCuts = 0, halfRule = true;
+  const exitCount = new Map();
+  const exitDays = new Set(exitSells.map((t) => t.date));
+  for (const t of cr.trades) {
+    const before = hold.get(t.symbol) || 0;
+    if (riskSell(t)) {
+      const after = before - t.shares;
+      if (after < 100) leftEnough = false;                                   // 永远至少留一手
+      if (after > 0 && t.shares < before) partialCuts++;
+      if (!(t.shares <= before / 2 + 1e-6 && t.shares >= before / 2 - 100)) halfRule = false;
+      exitCount.set(t.symbol, (exitCount.get(t.symbol) || 0) + 1);
+    }
+    hold.set(t.symbol, t.side === 'buy' ? before + t.shares : before - t.shares);
+  }
+  check('回测的风控卖出全部是部分减仓（至少留 100 股）', leftEnough && partialCuts > 0, { leftEnough, partialCuts });
+  check('每笔风控卖出 ≈ 可卖股数的 50%（取整到整手）', halfRule);
+  check('同一只最多自动减 3 次（exitMaxTimes）', Math.max(...exitCount.values()) <= 3, [...exitCount]);
+  check('减满 3 次后仍留着底仓', [...hold.values()].every((v) => v >= 100) && [...exitCount.keys()].every((s) => (hold.get(s) || 0) > 0),
+    { hold: [...hold], count: [...exitCount] });
+  const buyOnExitDays = cr.trades.filter((t) => t.side === 'buy' && exitDays.has(t.date));
+  check('风控减仓当天只减不加（当天没有买单）', buyOnExitDays.length === 0, buyOnExitDays.length);
+}
+
+/* ================= 日内时点 + 量能闸门（v1.16.8）：什么时候卖、什么量才卖 ================= */
+section('日内时点 + 量能闸门（v1.16.8）');
+{
+  const base = normalizeCfg({});
+  check('闸门默认值：10:30 观察期结束 / 量比 1 / 14:30 尾盘兜底',
+    base.exitStartTime === '10:30' && base.exitVolRatioMin === 1 && base.exitForceTime === '14:30',
+    { s: base.exitStartTime, v: base.exitVolRatioMin, f: base.exitForceTime });
+  check('时点解析：9:30 / 09:30 / 14:30 → 当天分钟数',
+    parseClock('9:30') === 570 && parseClock('09:30') === 570 && parseClock('14:30') === 870);
+  check('时点解析：非法值返回 null',
+    parseClock('25:00') === null && parseClock('10:60') === null && parseClock('abc') === null && parseClock(null) === null);
+  const fix = normalizeCfg({ exitStartTime: '9:45', exitForceTime: 'abc', exitVolRatioMin: 99 });
+  check('时点归一化：9:45 → 09:45；非法时点回落默认；量比钳位到 10',
+    fix.exitStartTime === '09:45' && fix.exitForceTime === '14:30' && fix.exitVolRatioMin === 10,
+    { s: fix.exitStartTime, f: fix.exitForceTime, v: fix.exitVolRatioMin });
+  const swap = normalizeCfg({ exitStartTime: '11:00', exitForceTime: '09:45' });
+  check('尾盘兜底早于观察期结束 → 按观察期结束时刻算（不会还没看量就先兜底）',
+    swap.exitForceTime === '11:00', swap.exitForceTime);
+  const clamped = normalizeCfg({ exitStartTime: '08:00', exitForceTime: '16:00' });
+  check('交易时段外的时点钳到 09:30~15:00',
+    clamped.exitStartTime === '09:30' && clamped.exitForceTime === '15:00',
+    { s: clamped.exitStartTime, f: clamped.exitForceTime });
+  check('normalizeClock 单独用也安全', normalizeClock('xx', undefined) === '10:30' && normalizeClock('14:35', '10:30') === '14:35');
+
+  const cfg = normalizeCfg({ exitStartTime: '10:30', exitVolRatioMin: 1, exitForceTime: '14:30' });
+  /* ① 开盘观察期：还没到 exitStartTime，放量也不卖 */
+  const w1 = exitTimingGate({ now: '10:00', volRatio: 3, cfg });
+  check('开盘观察期：10:00 量比 3 也不卖', w1.allow === false && w1.phase === 'watch', w1);
+  check('开盘观察期的理由写明「开盘观察期」与结束时刻', /开盘观察期/.test(w1.wait) && /10:30/.test(w1.wait), w1.wait);
+  const w2 = exitTimingGate({ now: '10:29', volRatio: 5, cfg });
+  check('观察期边界：10:29 仍不卖', w2.allow === false && w2.phase === 'watch', w2);
+  const w3 = exitTimingGate({ now: '10:30', volRatio: 1.2, cfg });
+  check('观察期结束：10:30 起放量（量比 1.2 ≥ 1）允许卖', w3.allow === true && w3.phase === 'confirm', w3);
+
+  /* ② 量能确认：观察期后，量比不够就等 */
+  const c1 = exitTimingGate({ now: '11:00', volRatio: 0.8, cfg });
+  check('缩量不卖：量比 0.8 < 1 → 拦下', c1.allow === false && c1.phase === 'confirm', c1);
+  check('缩量理由写明当前量比和尾盘兜底时刻', /缩量等待/.test(c1.wait) && /0\.8/.test(c1.wait) && /14:30/.test(c1.wait), c1.wait);
+  const c2 = exitTimingGate({ now: '11:00', volRatio: 1, cfg });
+  check('量比刚好等于下限 1 → 允许卖', c2.allow === true && c2.phase === 'confirm', c2);
+  const c3 = exitTimingGate({ now: '13:15', volRatio: null, cfg });
+  check('量比缺失（null）不拿缺数据当理由拦单', c3.allow === true && c3.phase === 'confirm', c3);
+  const c4 = exitTimingGate({ now: '13:15', volRatio: undefined, cfg });
+  check('量比 undefined 同样放行', c4.allow === true && c4.phase === 'confirm', c4);
+  const noVol = normalizeCfg({ exitStartTime: '10:30', exitVolRatioMin: 0, exitForceTime: '14:30' });
+  const c5 = exitTimingGate({ now: '10:31', volRatio: 0.1, cfg: noVol });
+  check('量能下限设 0 → 不看量，观察期一过就允许卖', c5.allow === true && c5.phase === 'confirm', c5);
+  const closed = normalizeCfg({ exitStartTime: '09:30', exitVolRatioMin: 0, exitForceTime: '14:30' });
+  const c6 = exitTimingGate({ now: '09:31', volRatio: null, cfg: closed });
+  check('观察期 09:30 结束 + 不看量 → 相当于关闭闸门', c6.allow === true, c6);
+  const c7 = exitTimingGate({ now: '10:45', volRatio: 0.5, cfg });
+  check('缩量被拦时 phase 为 confirm（不是 watch / force）', c7.phase === 'confirm', c7.phase);
+
+  /* ③ 尾盘兜底：到点还触发风控就减，不看量 */
+  const f1 = exitTimingGate({ now: '14:29', volRatio: 0.2, cfg });
+  check('尾盘兜底前 1 分钟：缩量仍拦', f1.allow === false && f1.phase === 'confirm', f1);
+  const f2 = exitTimingGate({ now: '14:30', volRatio: 0.2, cfg });
+  check('到 14:30 尾盘兜底：量比 0.2 也按分批规则卖', f2.allow === true && f2.phase === 'force', f2);
+  const f3 = exitTimingGate({ now: '14:59', volRatio: null, cfg });
+  check('尾盘兜底不看量比（缺失也放行）', f3.allow === true && f3.phase === 'force', f3);
+
+  /* 时点缺失/非法时宁可不卖（安全默认） */
+  const b1 = exitTimingGate({ now: 'abc', volRatio: 3, cfg });
+  check('当前时刻无法解析 → 按观察期处理，宁可不卖', b1.allow === false && b1.phase === 'watch', b1);
+  check('exitTimingGate 不传参数也不崩', exitTimingGate().allow === false);
+  check('闸门不改动传进来的 cfg（纯函数）',
+    (() => { const my = { exitStartTime: '10:00', exitVolRatioMin: 2, exitForceTime: '14:00' }; exitTimingGate({ now: '10:30', volRatio: 1, cfg: my }); return my.exitStartTime === '10:00' && my.exitVolRatioMin === 2 && my.exitForceTime === '14:00'; })());
+}
+
+/* ================= 方向过滤 + 大盘温度（v1.16.9）：放量下跌才卖，放量上涨不卖 ================= */
+section('方向过滤（v1.16.9）：今天在涨/平盘不卖，放量下跌才确认，尾盘兜底不看方向');
+{
+  const cfg = normalizeCfg({ exitStartTime: '10:30', exitVolRatioMin: 1, exitForceTime: '14:30' });
+
+  /* ① 方向：changePct ≥ 0 一律先不卖（不管量比多大） */
+  const up1 = exitTimingGate({ now: '11:00', volRatio: 3, changePct: 2.35, cfg });
+  check('放量上涨（+2.35%，量比 3）→ 不卖', up1.allow === false && up1.phase === 'confirm', up1);
+  check('上涨被拦的理由写明涨幅「今日上涨 +2.35%」与尾盘兜底时刻',
+    /今日上涨 \+2\.35%/.test(up1.wait) && /不是放量下跌/.test(up1.wait) && /14:30/.test(up1.wait), up1.wait);
+  check('上涨被拦的 label 是「上涨不卖」', up1.label === '上涨不卖', up1.label);
+  const up2 = exitTimingGate({ now: '11:00', volRatio: 0.3, changePct: 2.35, cfg });
+  check('上涨且缩量：先按方向拦（理由仍是上涨，不是缩量）',
+    up2.allow === false && /今日上涨/.test(up2.wait) && !/缩量等待/.test(up2.wait), up2);
+  const flat = exitTimingGate({ now: '11:00', volRatio: 5, changePct: 0, cfg });
+  check('平盘（0%）不算下跌 → 不卖，label「平盘不卖」',
+    flat.allow === false && flat.label === '平盘不卖' && /今日平盘/.test(flat.wait), flat);
+  const upNoVol = exitTimingGate({ now: '11:00', volRatio: null, changePct: 1.5, cfg });
+  check('量比缺失时方向照样管用：上涨仍拦', upNoVol.allow === false && /今日上涨 \+1\.5%/.test(upNoVol.wait), upNoVol);
+
+  /* ② 放量下跌才确认 */
+  const dn1 = exitTimingGate({ now: '11:00', volRatio: 1.2, changePct: -2.1, cfg });
+  check('下跌 -2.1% 且量比 1.2 ≥ 1 → 放量下跌确认，允许卖',
+    dn1.allow === true && dn1.phase === 'confirm' && /放量下跌确认/.test(dn1.label) && /1\.2/.test(dn1.label), dn1);
+  const dn2 = exitTimingGate({ now: '11:00', volRatio: 0.7, changePct: -2.1, cfg });
+  check('下跌但缩量（量比 0.7 < 1）→ 仍要等', dn2.allow === false && /缩量等待/.test(dn2.wait), dn2);
+  check('缩量等待的理由带上当日跌幅', /-2\.1%/.test(dn2.wait), dn2.wait);
+  const dn3 = exitTimingGate({ now: '11:00', volRatio: 1, changePct: -0.01, cfg });
+  check('刚翻绿（-0.01%）+ 量比正好 1 → 允许卖（边界）', dn3.allow === true, dn3);
+  const dn4 = exitTimingGate({ now: '11:00', volRatio: 0.1, changePct: 0, cfg });
+  check('平盘 + 缩量：按方向拦（平盘不卖）', dn4.allow === false && dn4.label === '平盘不卖', dn4);
+
+  /* ③ 时点优先级：观察期 > 方向 > 量能；尾盘兜底不看方向 */
+  const w = exitTimingGate({ now: '10:00', volRatio: 3, changePct: -2, cfg });
+  check('观察期内即使放量下跌也不卖（watch 最优先）', w.allow === false && w.phase === 'watch', w);
+  const f = exitTimingGate({ now: '14:30', volRatio: 0.2, changePct: 3.5, cfg });
+  check('到 14:30 尾盘兜底：放量上涨也按分批规则卖（phase=force）',
+    f.allow === true && f.phase === 'force', f);
+  const f2 = exitTimingGate({ now: '14:29', volRatio: 0.2, changePct: 3.5, cfg });
+  check('14:29 还在确认阶段：上涨仍拦', f2.allow === false && f2.phase === 'confirm', f2);
+
+  /* ④ 量比下限设 0 只关掉「量」这一项；要连方向一起关，就把兜底时刻设成 ≤ 观察期结束 */
+  const noVol = normalizeCfg({ exitStartTime: '10:30', exitVolRatioMin: 0, exitForceTime: '14:30' });
+  const nv1 = exitTimingGate({ now: '11:00', volRatio: 0.1, changePct: 1.8, cfg: noVol });
+  check('量比不设下限 ≠ 不看方向：上涨仍不卖', nv1.allow === false && nv1.label === '上涨不卖', nv1);
+  const nv2 = exitTimingGate({ now: '11:00', volRatio: 0.1, changePct: -1.8, cfg: noVol });
+  check('量比不设下限 + 今日下跌 → 放行', nv2.allow === true && nv2.label === '未设量能下限', nv2);
+  const off = normalizeCfg({ exitStartTime: '09:30', exitVolRatioMin: 0, exitForceTime: '09:30' });
+  check('兜底时刻 = 观察期结束（09:30）→ 整个闸门关闭，上涨也直接放行（force）',
+    off.exitForceTime === '09:30' && exitTimingGate({ now: '09:31', volRatio: 0.1, changePct: 2, cfg: off }).phase === 'force'
+    && exitTimingGate({ now: '09:31', volRatio: 0.1, changePct: 2, cfg: off }).allow === true, off);
+  check('不传 changePct 时保持旧行为（量够就放行）：向后兼容',
+    exitTimingGate({ now: '11:00', volRatio: 1, cfg }).allow === true
+    && exitTimingGate({ now: '11:00', volRatio: 0.5, cfg }).allow === false);
+}
+
+section('大盘温度（v1.16.9）：涨跌家数只认沪市+深市全市场，普涨/普跌/分化的标签');
+{
+  const surgeRows = [
+    { symbol: 'sh000001', name: '上证指数', changePct: 0.85, volRatio: 1.35, upCount: 1600, downCount: 620, flatCount: 60 },
+    { symbol: 'sz399001', name: '深证成指', changePct: 1.25, volRatio: 1.4, upCount: 2100, downCount: 700, flatCount: 80 },
+    { symbol: 'sz399006', name: '创业板指', changePct: 2.1, volRatio: 1.5, upCount: 1100, downCount: 300, flatCount: 20 },
+    { symbol: 'sh000300', name: '沪深300', changePct: 1.0, volRatio: 1.2, upCount: 200, downCount: 80, flatCount: 20 },
+  ];
+  const surge = marketTemperature(surgeRows);
+  check('普涨放量：三大指数全红 + 上涨家数占比 ≥ 65% + 指数平均量比 ≥ 1',
+    surge.ok === true && surge.regime === 'surge' && surge.label === '普涨放量' && surge.volUp === true, surge);
+  check('涨跌家数只累加 sh000001 + sz399001（创业板/沪深300 是子集，不能重复加）',
+    surge.up === 3700 && surge.down === 1320 && surge.flat === 140, { up: surge.up, down: surge.down, flat: surge.flat });
+  check('上涨占比 = 3700 / (3700+1320) = 73.7%',
+    surge.breadthPct === 73.7, surge.breadthPct);
+  check('平均涨幅/平均量比按指数取均值（(0.85+1.25+2.1+1.0)/4=1.3，(1.35+1.4+1.5+1.2)/4=1.36）',
+    surge.avgChangePct === 1.3 && surge.avgVolRatio === 1.36, { c: surge.avgChangePct, v: surge.avgVolRatio });
+  check('indices 带名称与涨跌幅（界面要列出来）',
+    surge.indices.length === 4 && surge.indices[0].name === '上证指数' && surge.indices[0].changePct === 0.85, surge.indices);
+
+  const panicRows = [
+    { symbol: 'sh000001', name: '上证指数', changePct: -1.2, volRatio: 1.3, upCount: 400, downCount: 1800, flatCount: 50 },
+    { symbol: 'sz399001', name: '深证成指', changePct: -1.8, volRatio: 1.25, upCount: 500, downCount: 2400, flatCount: 80 },
+    { symbol: 'sz399006', name: '创业板指', changePct: -2.6, volRatio: 1.4, upCount: 150, downCount: 1100, flatCount: 20 },
+  ];
+  const panic = marketTemperature(panicRows);
+  check('普跌放量：全跌 + 上涨家数占比 ≤ 35% → regime panic / 普跌放量',
+    panic.regime === 'panic' && panic.label === '普跌放量' && panic.up === 900 && panic.down === 4200 && panic.breadthPct === 17.6, panic);
+  const panicLowVol = marketTemperature(panicRows.map((r) => ({ ...r, volRatio: 0.8 })));
+  check('普跌但指数缩量 → 标签「普跌（缩量）」，volUp=false',
+    panicLowVol.regime === 'panic' && panicLowVol.label === '普跌（缩量）' && panicLowVol.volUp === false, panicLowVol);
+  const surgeLowVol = marketTemperature(surgeRows.map((r) => ({ ...r, volRatio: 0.7 })));
+  check('普涨但指数缩量 → 标签「普涨（缩量）」', surgeLowVol.regime === 'surge' && surgeLowVol.label === '普涨（缩量）', surgeLowVol.label);
+  const surgeNoVol = marketTemperature(surgeRows.map((r) => ({ ...r, volRatio: null })));
+  check('量比拿不到 → volUp=null，标签只说「普涨」不硬说放量',
+    surgeNoVol.volUp === null && surgeNoVol.label === '普涨', surgeNoVol.label);
+
+  const mixedRows = [
+    { symbol: 'sh000001', name: '上证指数', changePct: 0.3, volRatio: 1.1, upCount: 1100, downCount: 1100, flatCount: 60 },
+    { symbol: 'sz399001', name: '深证成指', changePct: -0.2, volRatio: 1.05, upCount: 1300, downCount: 1400, flatCount: 80 },
+  ];
+  const mixed = marketTemperature(mixedRows);
+  check('指数有涨有跌 → 分化（不比家数）', mixed.regime === 'mixed' && mixed.label === '分化', mixed);
+  const weakSurge = marketTemperature(surgeRows.map((r) => (r.symbol === 'sz399001' ? { ...r, changePct: -0.1 } : r)));
+  check('指数没全红（深成指翻绿）→ 不算普涨，即使家数占比高', weakSurge.regime === 'mixed' && weakSurge.label === '分化', weakSurge);
+  const nastySurge = marketTemperature(surgeRows.map((r) => (r.upCount != null ? { ...r, upCount: 900, downCount: 1300 } : r)));
+  check('指数全红但上涨占比只有 41%（赚指数不赚钱）→ 不算普涨', nastySurge.regime === 'mixed' && nastySurge.breadthPct === 40.9, nastySurge);
+  const oneIndex = marketTemperature([{ symbol: 'sh000001', name: '上证指数', changePct: 1.2, volRatio: 1.3, upCount: 1800, downCount: 500, flatCount: 40 }]);
+  check('只有一个指数时不硬判普涨（保守）→ mixed，但家数占比仍给', oneIndex.regime === 'mixed' && oneIndex.breadthPct === 78.3 && oneIndex.ok === true, oneIndex);
+  const noCounts = marketTemperature([{ symbol: 'sh000001', name: '上证指数', changePct: 0.5, volRatio: 1.1 }]);
+  check('拿不到家数 → breadthPct=null，不判普涨/普跌', noCounts.breadthPct === null && noCounts.regime === 'mixed' && noCounts.ok === true, noCounts);
+  check('空输入/垃圾输入不崩：ok=false，label「暂无数据」',
+    marketTemperature().ok === false && marketTemperature(null).ok === false && marketTemperature([null, 1, 'x']).ok === false
+    && marketTemperature([]).label === '暂无数据');
+  check('不是全市场指数（只有沪深300）不贡献家数',
+    marketTemperature([{ symbol: 'sh000300', name: '沪深300', changePct: 1, volRatio: 1.2, upCount: 800, downCount: 200, flatCount: 0 }]).breadthPct === null);
+}
+
+section('大盘温度 × 闸门（v1.16.9）：普跌放量个股缩量也放行；普涨只卖当日放量下跌的弱势股');
+{
+  const cfg = normalizeCfg({ exitStartTime: '10:30', exitVolRatioMin: 1, exitForceTime: '14:30' });
+  const surgeRows = [
+    { symbol: 'sh000001', name: '上证指数', changePct: 1.1, volRatio: 1.4, upCount: 1700, downCount: 550, flatCount: 40 },
+    { symbol: 'sz399001', name: '深证成指', changePct: 1.6, volRatio: 1.45, upCount: 2100, downCount: 650, flatCount: 60 },
+    { symbol: 'sz399006', name: '创业板指', changePct: 2.2, volRatio: 1.5, upCount: 1100, downCount: 280, flatCount: 20 },
+  ];
+  const panicRows = [
+    { symbol: 'sh000001', name: '上证指数', changePct: -1.2, volRatio: 1.3, upCount: 400, downCount: 1800, flatCount: 50 },
+    { symbol: 'sz399001', name: '深证成指', changePct: -1.8, volRatio: 1.25, upCount: 500, downCount: 2400, flatCount: 80 },
+    { symbol: 'sz399006', name: '创业板指', changePct: -2.6, volRatio: 1.4, upCount: 150, downCount: 1100, flatCount: 20 },
+  ];
+  const surgeM = marketTemperature(surgeRows);
+  const panicM = marketTemperature(panicRows);
+
+  const up = exitTimingGate({ now: '11:00', volRatio: 3, changePct: 3.2, market: surgeM, cfg });
+  check('普涨放量 + 个股放量上涨 → 不卖，理由里带大盘环境标签',
+    up.allow === false && up.label === '上涨不卖' && /大盘：普涨放量/.test(up.wait), up);
+  const weak = exitTimingGate({ now: '11:00', volRatio: 1.1, changePct: -2.2, market: surgeM, cfg });
+  check('普涨放量但个股放量下跌（弱势股）→ 照常确认卖', weak.allow === true && /放量下跌确认/.test(weak.label), weak);
+  const weakLowVol = exitTimingGate({ now: '11:00', volRatio: 0.6, changePct: -2.2, market: surgeM, cfg });
+  check('普涨放量 + 个股缩量下跌 → 不算确认，继续等', weakLowVol.allow === false && /缩量等待/.test(weakLowVol.wait), weakLowVol);
+
+  const pn1 = exitTimingGate({ now: '11:00', volRatio: 0.6, changePct: -2.5, market: panicM, cfg });
+  check('普跌放量 + 个股下跌但缩量 → 大盘本身即确认，放行',
+    pn1.allow === true && /大盘普跌放量/.test(pn1.label) && /0\.6/.test(pn1.label), pn1);
+  const panicLowVolM = marketTemperature(panicRows.map((r) => ({ ...r, volRatio: 0.8 })));
+  const pn2 = exitTimingGate({ now: '11:00', volRatio: 0.6, changePct: -2.5, market: panicLowVolM, cfg });
+  check('普跌但指数缩量（volUp=false）→ 不放宽，仍缩量等待', pn2.allow === false && /缩量等待/.test(pn2.wait), pn2);
+  const pn3 = exitTimingGate({ now: '11:00', volRatio: 0.6, changePct: 0.8, market: panicM, cfg });
+  check('普跌放量环境里个股逆势上涨 → 方向过滤仍优先拦下', pn3.allow === false && pn3.label === '上涨不卖', pn3);
+  const pn4 = exitTimingGate({ now: '11:00', volRatio: 1.3, changePct: -2.5, market: panicM, cfg });
+  check('普跌放量 + 个股自己量比也够 → 正常「放量下跌确认」', pn4.allow === true && /放量下跌确认/.test(pn4.label), pn4);
+  const noMarket = exitTimingGate({ now: '11:00', volRatio: 0.6, changePct: -2.5, market: null, cfg });
+  check('大盘温度缺失时不影响原判断（缩量仍等）', noMarket.allow === false && /缩量等待/.test(noMarket.wait), noMarket);
+  const badMarket = exitTimingGate({ now: '11:00', volRatio: 1.1, changePct: -2.5, market: 'x', cfg });
+  check('market 传垃圾值也不崩', badMarket.allow === true, badMarket);
+}
+
+/* ================================================================
+ * v1.16.10 四项逻辑修复
+ *   1) 模拟盘持仓最高价：追踪止盈在模拟盘能触发（highWaterOf / normalizeSimHighWater）
+ *   3) 风控冻结：触发退出的票不再被再平衡减仓/清仓/买回（planOrders frozen）
+ *   4) 最短持有期：planOrders 的 tooYoung 两条通道都生效（heldDays）
+ * ================================================================ */
+section('模拟盘持仓最高价（v1.16.10）：同一轮只涨不跌、换一轮重算、首刷以成本/现价兜底');
+{
+  const cfg = normalizeCfg({ trailPct: 10, stopLossPct: -8, exitScore: 40, minHoldDays: 3 });
+  // 同一轮：现价回落不动水位，现价创新高抬水位
+  check('同一轮现价回落 → 水位不动', highWaterOf({ prev: 1.1, prevSince: '20261201', since: '20261201', cost: 1.0, price: 1.05 }) === 1.1);
+  check('同一轮现价创新高 → 水位抬高', highWaterOf({ prev: 1.1, prevSince: '20261201', since: '20261201', cost: 1.0, price: 1.2 }) === 1.2);
+  // 清仓后再买回（since 变了）：旧高点是上一轮的，不能沿用
+  check('换一轮（since 变了）→ 不沿用上一轮高点', highWaterOf({ prev: 1.5, prevSince: '20261101', since: '20261201', cost: 1.0, price: 1.02 }) === 1.02);
+  // 首刷/没有记录：以 max(成本, 现价) 起步（升级后不能凭空知道历史最高）
+  check('没有旧记录 → max(成本, 现价) 起步', highWaterOf({ cost: 1.0, price: 1.08 }) === 1.08);
+  check('没有旧记录且现价低于成本 → 以成本起步（不会一上来就把水位记到成本以下）', highWaterOf({ cost: 1.0, price: 0.95 }) === 1.0);
+  check('取不到价但有同一轮旧水位 → 保留旧水位', highWaterOf({ prev: 1.12, prevSince: '20261201', since: '20261201', cost: 1.0, price: 0 }) === 1.12);
+  check('什么都没有 → 0', highWaterOf({}) === 0 && highWaterOf() === 0);
+  check('水位保留四位小数', highWaterOf({ cost: 1, price: 1.012345 }) === 1.0123);
+
+  // 状态归整
+  const norm = normalizeSimHighWater({
+    sh515050: { highWater: 1.05678, since: '20261215' },
+    sz159168: { highWater: '2.5', since: '2026-12-15' },
+    bad: { highWater: -1 }, zero: { highWater: 0 }, nan: { highWater: 'x' }, junk: null,
+    long: { highWater: 1, since: 'x'.repeat(50) },
+  });
+  check('normalizeSimHighWater：正数保留四位、since 非 8 位日键置空', norm.sh515050 && norm.sh515050.highWater === 1.0568 && norm.sh515050.since === '20261215'
+    && norm.sz159168 && norm.sz159168.highWater === 2.5 && norm.sz159168.since === '', norm);
+  check('normalizeSimHighWater：非正/非数/空值丢掉；超长 since 清空但水位保留', !norm.bad && !norm.zero && !norm.nan && !norm.junk && norm.long && norm.long.since === '');
+  check('normalizeSimHighWater：非对象输入返回空表', Object.keys(normalizeSimHighWater(null)).length === 0 && Object.keys(normalizeSimHighWater('x')).length === 0 && Object.keys(normalizeSimHighWater([1])).length === 0);
+
+  // 核心回归：以前模拟盘 pos.highWater 恒为 0 → trailPct 永远不触发
+  const scoredBySym = new Map([['A', { symbol: 'A', score: 90, rank: 1 }]]);
+  const flat = { symbol: 'A', shares: 1000, avgCost: 1.0, price: 1.08, highWater: 0, heldDays: 5 };
+  check('highWater=0（旧模拟盘口径）→ 回落 10% 也不触发追踪止盈', exitSignal(flat, scoredBySym, cfg) === null);
+  const withHw = { ...flat, highWater: 1.2 };   // 1.08 ≤ 1.2×0.9=1.08
+  check('带上 highWater=1.2 → 现价 1.08 回落 10% 触发追踪止盈', /^追踪止盈/.test(exitSignal(withHw, scoredBySym, cfg) || ''), exitSignal(withHw, scoredBySym, cfg));
+  check('带上 highWater=1.2 → 现价 1.09 回落不足 10% 不卖', exitSignal({ ...withHw, price: 1.09 }, scoredBySym, cfg) === null);
+}
+
+section('风控冻结（v1.16.10）：风控票只走分批减仓，再平衡不许减它/清它/买回它');
+{
+  const cfg = normalizeCfg({ topK: 1, holdBuffer: 0, minTradeAmount: 100, rebalanceBand: 0, cashFloorPct: 0, minHoldDays: 0 });
+  const scored = [
+    { symbol: 'A', score: 90, rank: 1, close: 10 },
+    { symbol: 'B', score: 80, rank: 2, close: 10 },
+    { symbol: 'X', score: 10, rank: 9, close: 10 },
+  ];
+  const posA = { symbol: 'A', shares: 1000, price: 10, marketValue: 10000, heldDays: 10 };
+  const posX = { symbol: 'X', shares: 1000, price: 10, marketValue: 10000, heldDays: 10 };
+  const base = {
+    scored, totalAssets: 100000, cash: 90000, cannotSell: new Set(),
+  };
+
+  // (a) 已进 exits 的分批减仓票（mustSell 只卖 100 股）且仍在 targets 里 → 不能再被买回
+  const exitAndTarget = planOrders({
+    ...base,
+    targets: [
+      { symbol: 'A', weight: 25, price: 10, score: 90, rank: 1 },
+      { symbol: 'B', weight: 25, price: 10, score: 80, rank: 2 },
+    ],
+    positions: [posA], mustSell: [{ symbol: 'A', shares: 100, why: '止损：浮亏 -9%' }],
+    frozen: new Set(['A']),
+  });
+  check('exits 里的票只卖 mustSell 那一批（100 股），不多卖', exitAndTarget.sells.length === 1
+    && exitAndTarget.sells[0].symbol === 'A' && exitAndTarget.sells[0].shares === 100 && exitAndTarget.sells[0].exit === true, exitAndTarget.sells);
+  check('exits 里的票不再被目标权重的买单买回来', !exitAndTarget.buys.some((b) => b.symbol === 'A'), exitAndTarget.buys);
+
+  // (b) 被 planExitCut 步长/最小金额拦下（exitWaits 非 gate）的票：目标权重想减它的仓 → 冻结后不动
+  const reduceTarget = { symbol: 'A', weight: 5, price: 10, score: 90, rank: 1 };   // 目标 5% = 500 股 < 1000 股
+  const noFrozen = planOrders({ ...base, targets: [reduceTarget], positions: [posA], mustSell: [] });
+  check('对照：未冻结时再平衡会把 A 从 1000 股减到 500 股', noFrozen.sells.length === 1 && noFrozen.sells[0].symbol === 'A' && noFrozen.sells[0].shares === 500, noFrozen.sells);
+  const frozenReduce = planOrders({ ...base, targets: [reduceTarget], positions: [posA], mustSell: [], frozen: new Set(['A']) });
+  check('冻结后：目标权重减仓被跳过（A 不出现在 sells）', frozenReduce.sells.length === 0, frozenReduce.sells);
+
+  // (c) 评分掉队（排名保持区外）的票：不冻结会被第 3 步整只清掉 → 冻结后不整只清
+  const noFrozenDrop = planOrders({ ...base, targets: [], positions: [posX], mustSell: [] });
+  check('对照：未冻结时排名掉队（保持区外）会被整只清仓', noFrozenDrop.sells.length === 1 && noFrozenDrop.sells[0].symbol === 'X' && noFrozenDrop.sells[0].shares === 1000, noFrozenDrop.sells);
+  const frozenDrop = planOrders({ ...base, targets: [], positions: [posX], mustSell: [], frozen: new Set(['X']) });
+  check('冻结后：排名掉队的 X 不会被整只清仓', frozenDrop.sells.length === 0, frozenDrop.sells);
+  const frozenArray = planOrders({ ...base, targets: [], positions: [posX], mustSell: [], frozen: ['X'] });
+  check('frozen 传数组也生效', frozenArray.sells.length === 0, frozenArray.sells);
+
+  // (d) 冻结只挡再平衡，不挡自己的 mustSell 分批减仓
+  const frozenExit = planOrders({
+    ...base, targets: [], positions: [posA],
+    mustSell: [{ symbol: 'A', shares: 100, why: '止损：浮亏 -9%' }], frozen: new Set(['A']),
+  });
+  check('冻结的票自己的 mustSell 分批卖单照发', frozenExit.sells.length === 1 && frozenExit.sells[0].shares === 100, frozenExit.sells);
+}
+
+section('最短持有期（v1.16.10）：planOrders 的 tooYoung 对带 heldDays 的持仓生效');
+{
+  const cfg = normalizeCfg({ topK: 1, holdBuffer: 0, minTradeAmount: 100, rebalanceBand: 0, minHoldDays: 3 });
+  const scored = [{ symbol: 'X', score: 10, rank: 9, close: 10 }];
+  const mk = (heldDays) => planOrders({
+    targets: [], positions: [{ symbol: 'X', shares: 1000, price: 10, marketValue: 10000, heldDays }],
+    mustSell: [], scored, totalAssets: 100000, cash: 90000, cfg, cannotSell: new Set(),
+  });
+  const young = mk(1);
+  check('持有 1 天 < 最短持有 3 天 → 不因排名掉队清仓', young.sells.length === 0, young.sells);
+  check('被最短持有期拦下时 notes 写明原因', /才持有 1 天 < 3 天，暂不换仓/.test(young.notes.join('')), young.notes);
+  const old = mk(5);
+  check('持有 5 天 ≥ 3 天 → 照常清仓', old.sells.length === 1 && old.sells[0].symbol === 'X', old.sells);
+  const unknown = planOrders({
+    targets: [], positions: [{ symbol: 'X', shares: 1000, price: 10, marketValue: 10000 }],
+    mustSell: [], scored, totalAssets: 100000, cash: 90000, cfg, cannotSell: new Set(),
+  });
+  check('没带 heldDays（旧账本/旧调用方）→ 不挡卖出', unknown.sells.length === 1, unknown.sells);
 }
 
 console.log(`\n==== 通过 ${pass} / 失败 ${fail} ====`);

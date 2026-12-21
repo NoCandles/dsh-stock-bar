@@ -370,6 +370,8 @@ const fetchLog = [];
 const reorderLog = [];
 /** 行情保存请求体（按到达顺序记录），供 📌 上/下行情条断言用 */
 const itemSaveLog = [];
+/** 删除自选/持仓请求体（按到达顺序记录），供「移出自选连带清预警」断言用 */
+const itemRemoveLog = [];
 /** 模拟盘请求体（按到达顺序记录），供模拟盘断言用 */
 const simLog = [];
 /** AI 自动交易请求体（按到达顺序记录），供 /sim/auto 断言用 */
@@ -453,6 +455,8 @@ const QUANT_CFG = {
   topK: 3, minScore: 55, exitScore: 40, holdBuffer: 2,
   maxSinglePct: 25, maxInvestPct: 80, maxBuysPerDay: 3, rebalanceEvery: 5,
   stopLossPct: -8, trailPct: 10, maxDrawdownPct: 12,
+  exitCutPct: 50, exitStepPct: 8, exitMaxTimes: 3,
+  exitStartTime: '10:30', exitVolRatioMin: 1, exitForceTime: '14:30',
   rebalanceBand: 5, minTradeAmount: 2000, minHoldDays: 3,
   universe: [], feeBps: 2.5, minFee: 5, slipBps: 5, cashFloorPct: 10, lastRun: '',
   scope: 'random', randomPick: 14, dedupeTag: true,
@@ -486,6 +490,8 @@ const QUANT_STATE = {
     halted: false, reasons: [], investable: 18805.72, floor: 4931.23,
   },
   exits: [],
+  exitWaits: [],
+  intraday: { now: '10:45', phase: 'confirm', start: '10:30', force: '14:30', volMin: 1 },
   orders: [],
   factors: {
     trend: { label: '趋势', unit: '%', hint: 'MA5/MA20' },
@@ -865,6 +871,20 @@ function fakeFetch(url, init = {}) {
       }
     }
     body = { ok: true, item: it, state: STATE };
+  }
+  else if (u.includes('/items/remove')) {
+    // 宿主契约：POST /items/remove {symbol} -> { ok:true, removed, removedAlerts, state }
+    // 行为对齐真实宿主：移出自选/持仓时连带删掉该标的的预警
+    let patch = {};
+    try { patch = JSON.parse(init.body || '{}'); } catch { /* 空补丁 */ }
+    const sym = String(patch.symbol || '');
+    const had = STATE.items.some((x) => x.symbol === sym);
+    itemRemoveLog.push({ symbol: sym });
+    STATE.items = STATE.items.filter((x) => x.symbol !== sym);
+    STATE.strip = STATE.strip.filter((x) => x.symbol !== sym);
+    const alertsBefore = STATE.alerts.length;
+    STATE.alerts = STATE.alerts.filter((a) => a.symbol !== sym);
+    body = { ok: true, removed: had, removedAlerts: alertsBefore - STATE.alerts.length, state: STATE };
   }
   else if (u.includes('/examples')) {
     // 宿主契约：POST /examples -> { ok:true, added:[symbol...], state }
@@ -4477,15 +4497,25 @@ section('四层量化面板');
     && /dst-num/.test(String((n.props && n.props.className) || '')))
     .map((n) => n.props);
   const cfgInputs = qInputs();
-  /* 12 个：topK/minScore/holdBuffer/exitScore、maxSinglePct/maxInvestPct/rebalanceEvery、
-   * stopLoss/trail/maxDrawdown/minHoldDays、randomPick（随机范围抽几只） */
-  check('量化面板 12 个参数输入框', cfgInputs.length === 12, cfgInputs.length);
+  /* 18 个：topK/minScore/holdBuffer/exitScore、maxSinglePct/maxInvestPct/rebalanceEvery、
+   * stopLoss/trail/maxDrawdown/maxBuysPerDay、exitCutPct/exitStepPct/exitMaxTimes（v1.16.7 分批减仓）、
+   * exitStartTime/exitVolRatioMin/exitForceTime（v1.16.8 日内闸门）、randomPick（随机范围抽几只） */
+  check('量化面板 18 个参数输入框', cfgInputs.length === 18, cfgInputs.length);
   const numOf = (v) => qInputs().find((p) => String(p.value) === String(v));
   check('topK 输入框回填 3', !!numOf(3), qInputs().map((p) => p.value));
   check('minScore 回填 55', !!numOf(55), null);
   check('stopLossPct 回填 -8', !!numOf(-8), null);
   check('maxInvestPct 回填 80', !!numOf(80), null);
   check('randomPick 回填 14', !!numOf(14), qInputs().map((p) => p.value));
+  /* v1.16.7 分批减仓三参数：回填 + 只提交改动键 */
+  check('exitCutPct 回填 50（分批减仓比例）', !!numOf(50), qInputs().map((p) => p.value));
+  check('exitStepPct 回填 8（再减步长）', !!numOf(8), null);
+  check('exitMaxTimes 回填 3（最多减几次）', !!numOf(3), null);
+  /* v1.16.8 日内闸门三参数：观察期结束时刻 / 量比下限 / 尾盘兜底时刻 */
+  check('exitStartTime 回填 10:30（观察期结束）', !!numOf('10:30'), qInputs().map((p) => p.value));
+  check('exitVolRatioMin 回填 1（量比下限）',
+    qInputs().some((p) => String(p.value) === '1' && p.type === 'number'), qInputs().map((p) => p.value));
+  check('exitForceTime 回填 14:30（尾盘兜底）', !!numOf('14:30'), null);
 
   /* 范围只有两档：自选 / 随机。按钮必须成对出现，且当前档要带 dst-on。
      注意整页别处还有 dst-seg（模拟盘的「买入/卖出」），必须限定在量化面板里找。 */
@@ -4530,15 +4560,110 @@ section('四层量化面板');
     ?.props.onClick({});
   await settle(8);
 
-  /* 该卖清单：exits 非空时列出来 */
+  /* 该卖清单：exits 非空时列出来（v1.16.7 起带分批股数，不再写死清仓） */
   const keepExits = QUANT_STATE.exits;
-  QUANT_STATE.exits = [{ symbol: 'sh515050', name: '通信ETF华夏', why: '排名掉到第 4，超出保持区' }];
+  QUANT_STATE.exits = [{ symbol: 'sh515050', name: '通信ETF华夏', why: '排名掉到第 4，超出保持区', shares: 500 }];
   collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
     ?.props.onClick({});
   await settle(8);
-  check('有该卖标的时列出「今天该卖」',
-    /今天该卖：通信ETF华夏（排名掉到第 4/.test(allText(tree)), allText(tree).slice(0, 500));
+  check('有该卖标的时列出「今天该卖」（带分批股数）',
+    /今天该卖（分批减仓，不卖光）：通信ETF华夏 500 股（排名掉到第 4/.test(allText(tree)), allText(tree).slice(0, 500));
+  check('该卖提示写明「当天只减不加」', /当天只减不加，拿回的现金不会再被买回去/.test(allText(tree)), null);
   QUANT_STATE.exits = keepExits;
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+
+  /* 触发风控但这次不卖的（T+1 / 步长未到 / 次数用尽）：必须说清「为什么还没卖」 */
+  const keepWaits = QUANT_STATE.exitWaits;
+  QUANT_STATE.exitWaits = [{ symbol: 'sh515050', name: '通信ETF华夏', why: '止损：浮亏 -9.12% ≤ -8%', blocked: '已分批减仓 3 次（上限 3 次），留底仓不再自动卖' }];
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+  check('触发但没卖的显示「还没卖」和原因',
+    /还没卖：通信ETF华夏（止损：浮亏 -9\.12% ≤ -8% → 已分批减仓 3 次/.test(allText(tree)), allText(tree).slice(0, 500));
+  QUANT_STATE.exitWaits = keepWaits;
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+
+  /* v1.16.8 日内闸门：观察期 / 量能确认 / 尾盘兜底三种时段，面板要说清现在处于什么阶段 */
+  check('日内闸门说明：量比确认阶段',
+    /日内闸门（现在 10:45）：风控减仓要今日下跌且量比 ≥ 1，放量上涨不卖、缩量先等、14:30 后尾盘兜底/.test(allText(tree)),
+    allText(tree).slice(0, 600));
+  const keepIntraday = QUANT_STATE.intraday;
+  QUANT_STATE.intraday = { now: '09:41', phase: 'watch', start: '10:30', force: '14:30', volMin: 1 };
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+  check('开盘观察期：面板写明「10:30 前开盘观察期，量化不下单」',
+    /日内闸门（现在 09:41）：10:30 前开盘观察期，量化不下单；风控减仓要今日下跌且量比 ≥ 1/.test(allText(tree)),
+    allText(tree).slice(0, 600));
+  QUANT_STATE.intraday = { ...keepIntraday, volMin: 0 };
+  collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+    ?.props.onClick({});
+  await settle(8);
+  check('量比下限 0 时说清「量比不设下限」且方向过滤仍生效',
+    /风控减仓要今日下跌（量比不设下限），放量上涨不卖、触发了就按分批规则减/.test(allText(tree)),
+    allText(tree).slice(0, 600));
+
+  /* v1.16.9 大盘温度：普涨放量 / 普跌放量 / 分化三种环境，面板要显示环境标签、涨跌家数、上涨占比与三大指数 */
+  const rerunRank = async () => {
+    collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
+      ?.props.onClick({});
+    await settle(8);
+  };
+  const mktSurge = {
+    ok: true, regime: 'surge', label: '普涨放量', breadthPct: 73.7, up: 3700, down: 1320, flat: 140,
+    avgChangePct: 1.3, avgVolRatio: 1.36, volUp: true,
+    indices: [
+      { symbol: 'sh000001', name: '上证指数', changePct: 0.85, volRatio: 1.35 },
+      { symbol: 'sz399001', name: '深证成指', changePct: 1.25, volRatio: 1.4 },
+      { symbol: 'sz399006', name: '创业板指', changePct: 2.1, volRatio: 1.5 },
+    ],
+  };
+  QUANT_STATE.intraday = { ...keepIntraday, market: mktSurge };
+  await rerunRank();
+  let mktText = allText(tree);
+  check('大盘温度：普涨放量显示环境标签、全市场涨跌家数、上涨占比与三大指数涨跌幅',
+    /大盘温度：普涨放量 · 涨 3700 \/ 跌 1320（上涨占比 73\.7%） · 上证指数 \+0\.85% 深证成指 \+1\.25% 创业板指 \+2\.10%/.test(mktText),
+    mktText.slice(0, 700));
+  check('普涨放量给出方向提示：放量上涨的持仓不卖，等尾盘兜底',
+    /普涨放量：放量上涨的持仓不卖，等尾盘兜底/.test(mktText), mktText.slice(0, 700));
+  QUANT_STATE.intraday = {
+    ...keepIntraday,
+    market: {
+      ...mktSurge, regime: 'panic', label: '普跌放量', breadthPct: 17.6, up: 900, down: 4200, flat: 130, volUp: true,
+      indices: [
+        { symbol: 'sh000001', name: '上证指数', changePct: -1.2, volRatio: 1.3 },
+        { symbol: 'sz399001', name: '深证成指', changePct: -1.8, volRatio: 1.25 },
+        { symbol: 'sz399006', name: '创业板指', changePct: -2.6, volRatio: 1.4 },
+      ],
+    },
+  };
+  await rerunRank();
+  mktText = allText(tree);
+  check('大盘温度：普跌放量显示普跌标签（含负涨跌幅）并提示「个股缩量也可减」',
+    /大盘温度：普跌放量 · 涨 900 \/ 跌 4200（上涨占比 17\.6%） · 上证指数 -1\.20% 深证成指 -1\.80% 创业板指 -2\.60%/.test(mktText)
+    && /普跌放量：大盘本身即确认，个股缩量也可减/.test(mktText), mktText.slice(0, 700));
+  QUANT_STATE.intraday = {
+    ...keepIntraday,
+    market: { ...mktSurge, regime: 'mixed', label: '分化', breadthPct: 48.5, up: 2400, down: 2550 },
+  };
+  await rerunRank();
+  mktText = allText(tree);
+  check('大盘温度：分化时只显示标签/家数/指数，不硬给普涨普跌提示',
+    /大盘温度：分化 · 涨 2400 \/ 跌 2550（上涨占比 48\.5%）/.test(mktText)
+    && !/普涨放量：放量上涨的持仓不卖/.test(mktText) && !/普跌放量：大盘本身即确认/.test(mktText), mktText.slice(0, 700));
+  QUANT_STATE.intraday = {
+    ...keepIntraday,
+    market: { ok: false, regime: 'mixed', label: '暂无数据', breadthPct: null, up: null, down: null, flat: null, indices: [] },
+  };
+  await rerunRank();
+  mktText = allText(tree);
+  check('大盘温度取不到（ok=false）时面板不显示这一行，日内闸门说明照常显示',
+    !/大盘温度：/.test(mktText) && /日内闸门（现在 10:45）/.test(mktText), mktText.slice(0, 700));
+  QUANT_STATE.intraday = keepIntraday;
   collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
     ?.props.onClick({});
   await settle(8);
@@ -4576,6 +4701,25 @@ section('四层量化面板');
   await settle(8);
   check('回车提交新值', savesNow() === saveCount1 + 1, savesNow() - saveCount1);
   check('回车把 topK 写回 3', (STATE.settings.simQuant || {}).topK === 3, STATE.settings.simQuant && STATE.settings.simQuant.topK);
+  STATE.settings = settingsBefore;
+
+  /* v1.16.8 时点输入（HH:MM）：和数字一样，失焦/回车才提交，且只写这一个键 */
+  const startInput = () => qInputs().find((p) => p.type === 'text' && String(p.value) === '10:30');
+  check('找得到 exitStartTime 输入框（10:30）', !!startInput(), null);
+  const saveCountC0 = savesNow();
+  startInput().onChange({ target: { value: '10:00' } });
+  await settle(4);
+  check('时点输入过程中不提交（只改草稿）', savesNow() === saveCountC0, savesNow() - saveCountC0);
+  const startDraft = qInputs().find((p) => p.type === 'text' && String(p.value) === '10:00');
+  check('时点草稿值显示在输入框里', !!startDraft, qInputs().map((p) => p.value));
+  startDraft.onBlur({ target: { value: '10:00' } });
+  await settle(8);
+  check('时点失焦后提交一次设置', savesNow() === saveCountC0 + 1, savesNow() - saveCountC0);
+  check('时点只写 exitStartTime 这一个键，其余保持原样',
+    (STATE.settings.simQuant || {}).exitStartTime === '10:00'
+    && (STATE.settings.simQuant || {}).exitForceTime === '14:30'
+    && (STATE.settings.simQuant || {}).lastRun === '',
+    STATE.settings.simQuant && { s: STATE.settings.simQuant.exitStartTime, f: STATE.settings.simQuant.exitForceTime, l: STATE.settings.simQuant.lastRun });
   STATE.settings = settingsBefore;
 
   /* 启用开关 */
@@ -4838,6 +4982,104 @@ section('预警触发历史');
 
   // 收起，后面的用例按稳定布局继续
   if (histBtn()) { histBtn().props.onClick({}); await settle(8); }
+}
+
+section('移出自选时连带清理预警（先确认再删）');
+{
+  // 背景：用户反馈「自选里已经没有中国卫星了，为什么还在提醒」。
+  // 现在删自选/持仓会连带清掉这只票的预警；前端在有预警时先弹确认框告知。
+  const savedItems = STATE.items.slice();
+  const savedStrip = STATE.strip.slice();
+  const savedAlerts = STATE.alerts.slice();
+  const prevConfirm = globalThis.confirm;
+  const confirmCalls = [];
+  let confirmAnswer = false;
+  globalThis.confirm = (msg) => { confirmCalls.push(String(msg)); return confirmAnswer; };
+
+  const rowOf = (name) => collect(tree).find((n) => n.tag === 'tr' && allText(n.kids).includes(name));
+  const removeBtnOf = (name) => {
+    const row = rowOf(name);
+    return row
+      ? collect(row).find((n) => n.tag === 'button' && /移出自选|从持仓里移除/.test(String(n.props.title || '')))
+      : null;
+  };
+  const removesSent = () => fetchLog.filter((u2) => u2.includes('/items/remove')).length;
+  const clickRemove = async (btn, wait = 10) => {
+    let e = null;
+    try { btn.props.onClick({ preventDefault() {}, stopPropagation() {} }); } catch (err) { e = err; }
+    await settle(wait);
+    return e;
+  };
+
+  try {
+    check('切到自选标签页', clickText('自选'));
+    await settle(8);
+
+    // 1) 没有预警的票：不弹确认，直接删（夹具里只有招商银行一只自选未持仓；指数不在自选表里）
+    check('夹具：招商银行当前没有预警', !STATE.alerts.some((a) => a.symbol === 'sh600036'), STATE.alerts.map((a) => a.symbol));
+    const plainBtn = removeBtnOf('招商银行');
+    check('自选行上有「移出自选」按钮', !!plainBtn, plainBtn && plainBtn.props.title);
+    const beforePlain = removesSent();
+    confirmCalls.length = 0;
+    const errPlain = plainBtn ? await clickRemove(plainBtn) : null;
+    check('删没有预警的票不抛错', !!plainBtn && errPlain === null, errPlain && errPlain.message);
+    check('没有预警时不弹确认框', confirmCalls.length === 0, confirmCalls);
+    check('没有预警时直接发出 /items/remove', removesSent() === beforePlain + 1, fetchLog.slice(-3));
+    check('招商银行已从列表移除', !STATE.items.some((x) => x.symbol === 'sh600036') && !rowOf('招商银行'), null);
+
+    // 2) 把招商银行加回自选并种一条预警，刷新后前端状态里两样都有
+    // 注意用新数组：客户端 positions 是 useMemo([rows])，原地 push 时 rows 引用没变不会重算
+    STATE.items = STATE.items.concat(savedItems.find((x) => x.symbol === 'sh600036'));
+    const alertSeed = {
+      id: 'al-rm-watch', symbol: 'sh600036', code: '600036', name: '招商银行',
+      kind: 'price', op: '>=', value: 40, enabled: true, hit: false, current: 38.6,
+    };
+    STATE.alerts = STATE.alerts.concat(alertSeed);
+    check('刷新把股票和预警拉进前端状态', clickTitle('立即刷新行情'));
+    await settle(12);
+    check('自选行又有招商银行', !!removeBtnOf('招商银行'), rowOf('招商银行') && allText(rowOf('招商银行')));
+
+    // 3) 点 ✕ → 弹确认；取消不删
+    confirmAnswer = false;
+    confirmCalls.length = 0;
+    const beforeCancel = removesSent();
+    const errCancel = await clickRemove(removeBtnOf('招商银行'));
+    check('点「✕」有预警时弹确认框', confirmCalls.length === 1, confirmCalls);
+    check('确认文案写明股票、预警条数与后果',
+      /招商银行/.test(confirmCalls[0] || '') && /1 条预警/.test(confirmCalls[0] || '') && /一并删除/.test(confirmCalls[0] || ''),
+      confirmCalls[0]);
+    check('取消后不抛错', errCancel === null, errCancel && errCancel.message);
+    check('取消后不发删除请求', removesSent() === beforeCancel, removesSent() - beforeCancel);
+    check('取消后招商银行还在自选里', STATE.items.some((x) => x.symbol === 'sh600036') && !!rowOf('招商银行'), null);
+    check('取消后预警还在', STATE.alerts.some((a) => a.id === alertSeed.id), STATE.alerts.map((a) => a.symbol));
+
+    // 4) 确定 → 发出删除；宿主响应里该票及其预警都没了
+    confirmAnswer = true;
+    confirmCalls.length = 0;
+    const beforeOk = removesSent();
+    const errOk = await clickRemove(removeBtnOf('招商银行'), 14);
+    check('确认后不抛错', errOk === null, errOk && errOk.message);
+    check('确认后发出一次 /items/remove', removesSent() === beforeOk + 1, removesSent() - beforeOk);
+    check('请求体是这只票', !!itemRemoveLog.length && itemRemoveLog[itemRemoveLog.length - 1].symbol === 'sh600036',
+      itemRemoveLog[itemRemoveLog.length - 1]);
+    check('招商银行已从自选移除（界面）', !rowOf('招商银行'), null);
+    check('招商银行的预警被宿主一并清掉', !STATE.alerts.some((a) => a.symbol === 'sh600036'), STATE.alerts.map((a) => a.symbol));
+    check('别的票的预警不受影响', STATE.alerts.some((a) => a.symbol === MAOTAI), STATE.alerts.map((a) => a.symbol));
+
+    // 5) 预警页上也不再出现这只票（不是只在自选页藏起来）
+    check('切到预警标签页', clickText('预警'));
+    await settle(10);
+    check('预警页筛选与列表里不再有招商银行', !/招商银行/.test(allText(tree)), allText(tree).slice(0, 120));
+  } finally {
+    if (prevConfirm === undefined) delete globalThis.confirm;
+    else globalThis.confirm = prevConfirm;
+    // 还原夹具：后面的用例继续用原始数据（深证成指、招商银行、原始预警都在）
+    STATE.items = savedItems;
+    STATE.strip = savedStrip;
+    STATE.alerts = savedAlerts;
+    clickTitle('立即刷新行情');
+    await settle(10);
+  }
 }
 
 section('组合收益曲线');
