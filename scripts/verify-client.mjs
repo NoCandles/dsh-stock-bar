@@ -500,6 +500,14 @@ const QUANT_STATE = {
     lowVola: { label: '低波动', unit: '分', hint: '100 − ATR20%' },
     mom5: { label: '5日涨幅', unit: '%', hint: '近 5 日涨幅' },
   },
+  /* v1.16.12：宿主 /quant/state 带下来的每因子权重范围与默认值 */
+  weightBounds: {
+    trend: [0, 40], maAlign: [0, 25], mom5: [0, 30], mom20: [0, 25],
+    vol: [0, 25], pullback: [0, 25], rsiFit: [0, 25], lowVola: [0, 30],
+  },
+  defaultWeights: {
+    trend: 23, maAlign: 10, mom5: 15, mom20: 10, vol: 10, pullback: 10, rsiFit: 10, lowVola: 15,
+  },
 };
 /** /quant/backtest 打桩：指标字段与 lib/quant.js 的 backtest().metrics 对齐 */
 const QUANT_BT = {
@@ -4504,7 +4512,7 @@ section('四层量化面板');
    * exitStartTime/exitVolRatioMin/exitForceTime（v1.16.8 日内闸门）、randomPick（随机范围抽几只）、
    * minUniverseSize/minFactorCoverage/limitPct（v1.16.11：小样本门槛/因子覆盖/涨跌停闸门）；
    * 另外 smart 模式还会多出 smartCooldownDays/smartScoreGap 两个（见下方单独断言） */
-  check('量化面板 21 个参数输入框', cfgInputs.length === 21, cfgInputs.length);
+  check('量化面板 29 个参数输入框（21 个顶层参数 + 8 个因子权重）', cfgInputs.length === 29, cfgInputs.length);
   const numOf = (v) => qInputs().find((p) => String(p.value) === String(v));
   check('topK 输入框回填 3', !!numOf(3), qInputs().map((p) => p.value));
   check('minScore 回填 55', !!numOf(55), null);
@@ -4557,10 +4565,10 @@ section('四层量化面板');
   check('默认高亮固定周期', modeBtns().length === 2
     && /dst-on/.test(String(modeBtns()[0].props.className || ''))
     && /固定周期/.test(allText(modeBtns()[0].kids)), modeBtns().map((b) => b.props.className));
-  check('固定周期下没有冷静期/分差输入框', qInputs().length === 21, qInputs().length);
+  check('固定周期下没有冷静期/分差输入框', qInputs().length === 29, qInputs().length);
   modeBtns()[1].props.onClick({});
   await settle(10);
-  check('切到智能提前后多出冷静期/分差输入框（23 个）', qInputs().length === 23, qInputs().length);
+  check('切到智能提前后多出冷静期/分差输入框（31 个）', qInputs().length === 31, qInputs().length);
   check('冷静期回填 3', qInputs().some((p) => String(p.value) === '3' && /距上次真实调仓至少隔/.test(String(p.title || ''))), null);
   check('分差回填 8', qInputs().some((p) => String(p.value) === '8' && /比最弱持仓高出多少分/.test(String(p.title || ''))), null);
   SIM_STATE.quantRebalance = { due: false, days: 3, every: 5, lastRun: '20261210', next: '20261217', stale: '',
@@ -4583,7 +4591,7 @@ section('四层量化面板');
   delete QUANT_STATE.budget;
   modeBtns()[0].props.onClick({});
   await settle(10);
-  check('切回固定周期后回到 21 个输入框', qInputs().length === 21, qInputs().length);
+  check('切回固定周期后回到 29 个输入框', qInputs().length === 29, qInputs().length);
 
   /* 风控体检条：总资产 / 仓位 / 回撤 / 可动用 */
   const risk = findByClass(tree, 'dst-qrisk')[0];
@@ -4775,6 +4783,53 @@ section('四层量化面板');
     && (STATE.settings.simQuant || {}).exitForceTime === '14:30'
     && (STATE.settings.simQuant || {}).lastRun === '',
     STATE.settings.simQuant && { s: STATE.settings.simQuant.exitStartTime, f: STATE.settings.simQuant.exitForceTime, l: STATE.settings.simQuant.lastRun });
+  STATE.settings = settingsBefore;
+
+  /* ---- v1.16.12 因子权重：8 个可编辑输入框 + 各自范围（min/max）+ 恢复默认 ---- */
+  const weightInputs = () => qInputs().filter((p) => /可调范围/.test(String(p.title || '')));
+  check('因子权重区有 8 个输入框', weightInputs().length === 8, weightInputs().length);
+  check('权重输入框都带 min=0 与各自的上限',
+    weightInputs().every((p) => Number(p.min) === 0 && Number(p.max) > 0),
+    weightInputs().map((p) => ({ title: p.title, min: p.min, max: p.max })));
+  const trendW = weightInputs().find((p) => /MA5\/MA20｜可调范围 0~40，默认 23/.test(String(p.title || '')));
+  check('趋势权重输入框回填 20，范围 0~40，默认 23', !!trendW && String(trendW.value) === '20'
+    && Number(trendW.min) === 0 && Number(trendW.max) === 40 && /默认 23/.test(String(trendW.title)),
+    trendW && { v: trendW.value, min: trendW.min, max: trendW.max, t: trendW.title });
+  const lowW = weightInputs().find((p) => /ATR20%｜可调范围 0~30，默认 15/.test(String(p.title || '')));
+  check('低波动权重输入框回填 15，范围 0~30，默认 15', !!lowW && String(lowW.value) === '15'
+    && Number(lowW.max) === 30, lowW && { v: lowW.value, max: lowW.max });
+  const mom5W = weightInputs().find((p) => /近 5 日涨幅｜可调范围 0~30，默认 15/.test(String(p.title || '')));
+  check('5日涨幅权重输入框回填 15，范围 0~30', !!mom5W && String(mom5W.value) === '15'
+    && Number(mom5W.max) === 30, mom5W && { v: mom5W.value, max: mom5W.max });
+  check('权重区提示「合计不必凑 100」', /合计不必凑 100/.test(allText(tree)), null);
+
+  const wSave0 = savesNow();
+  trendW.onChange({ target: { value: '30' } });
+  await settle(4);
+  check('权重输入过程中不提交（只改草稿）', savesNow() === wSave0, savesNow() - wSave0);
+  weightInputs().find((p) => /MA5\/MA20｜可调范围 0~40/.test(String(p.title || '')))
+    .onBlur({ target: { value: '30' } });
+  await settle(8);
+  check('权重失焦后提交一次设置', savesNow() === wSave0 + 1, savesNow() - wSave0);
+  const wcfg = (STATE.settings.simQuant || {}).weights || {};
+  check('只改 trend 权重为 30，其余 7 个保持原值',
+    wcfg.trend === 30 && wcfg.maAlign === 10 && wcfg.mom5 === 15 && wcfg.mom20 === 10
+      && wcfg.vol === 10 && wcfg.pullback === 10 && wcfg.rsiFit === 10 && wcfg.lowVola === 15, wcfg);
+  check('权重提交后输入框回填 30',
+    weightInputs().some((p) => /可调范围 0~40/.test(String(p.title || '')) && String(p.value) === '30'),
+    weightInputs().map((p) => p.value));
+
+  const resetW = () => collect(quantRoot()).find((n) => n.tag === 'button' && allText(n.kids).includes('恢复默认权重'));
+  check('有「恢复默认权重」按钮', !!resetW(), null);
+  resetW().props.onClick({});
+  await settle(8);
+  const wdef = (STATE.settings.simQuant || {}).weights || {};
+  check('恢复默认权重把 8 个因子写回默认值',
+    wdef.trend === 23 && wdef.maAlign === 10 && wdef.mom5 === 15 && wdef.mom20 === 10
+      && wdef.vol === 10 && wdef.pullback === 10 && wdef.rsiFit === 10 && wdef.lowVola === 15, wdef);
+  check('恢复默认后输入框显示 23',
+    weightInputs().some((p) => /可调范围 0~40/.test(String(p.title || '')) && String(p.value) === '23'),
+    weightInputs().map((p) => p.value));
   STATE.settings = settingsBefore;
 
   /* 启用开关 */

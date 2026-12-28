@@ -411,6 +411,13 @@ node scripts/peek-pack.mjs sh600519 short
 - **面板**：`src/client/60-sim.js` 信号区新增「最少样本 / 因子覆盖」、组合区新增调仓模式 seg 与冷静期 / 评分差、风控区新增「到上限清仓」、执行区新增「涨跌停」；`verify-client.mjs` 夹具 `QUANT_CFG` 已加新字段，输入框 18→21，另加 3 个输入框测试 + 调仓模式 seg 测试 + exits final 文案测试。
 - **自检**：`verify-quant.mjs` 364 → 374；`verify-client.mjs` 1195 → 1209；`verify.mjs --offline` 486；`verify-analysis.mjs` 187；`build-client --check` 通过。
 
+## 因子权重可调范围（v1.16.12）
+
+- `lib/quant.js` 新增 `WEIGHT_BOUNDS`：`trend [0,40]`、`maAlign [0,25]`、`mom5 [0,30]`、`mom20 [0,25]`、`vol [0,25]`、`pullback [0,25]`、`rsiFit [0,25]`、`lowVola [0,30]`；`weightValue(k, raw)` 负责（非数字→默认、按因子钳位、保留两位小数）。
+- `normalizeCfg` 权重循环与 `applyOverlayWeights` 都用同一张表钳位；`quantPlan()` 额外返回 `weightBounds` / `defaultWeights`（`/quant/state` 透传，前端不写死一套范围）。
+- 面板 `QuantPanel` 新增「因子权重」区：8 个输入框（`min/max` 来自宿主）+ 范围文字 + 「恢复默认权重」；失焦/回车调用 `setCfg({ weights: { ...weights, [k]: v } })`；输入框草稿 key 用 `w.<因子>` 与顶层参数草稿区分。
+- `verify-quant.mjs` 374 → 384；`verify-client.mjs` 1209 → 1222（权重输入框数、范围、回填、提交、恢复默认）。
+
 ## 已知限制
 
 - 它是 DSH **窗口内**的状态栏，不是操作系统级的悬浮窗。页面级客户端插件没有创建

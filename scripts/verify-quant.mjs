@@ -12,6 +12,7 @@
 import {
   clamp, percentileRanks, smaAt, rsiAt, atrPctAt,
   factorsAt, scoreUniverse, describeScore, FACTOR_DEFS, DEFAULT_WEIGHTS, MIN_BARS,
+  WEIGHT_BOUNDS, weightValue, applyOverlayWeights,
   DEFAULT_QUANT_CFG, normalizeCfg, DEFAULT_UNIVERSE,
   riskState, checkBuy, targetWeights, targetWeightsDetail, exitSignal, planOrders,
   planExitCut, normalizeExitState, pruneExitState,
@@ -221,6 +222,29 @@ section('参数规范化：normalizeCfg（范围钳制）');
   check('universe 只留真值并截 40', normalizeCfg({ universe: ['a', null, 'b'] }).universe.join(',') === 'a,b');
   check('weights 缺项回落默认', near(normalizeCfg({ weights: {} }).weights.trend, DEFAULT_WEIGHTS.trend));
   check('weights 负数钳到 0', normalizeCfg({ weights: { trend: -5 } }).weights.trend === 0);
+  /* v1.16.12：因子权重按每个因子各自的上下限钳位（用户确认的范围） */
+  const WB = WEIGHT_BOUNDS;
+  check('权重范围表 8 个因子齐全且与 FACTOR_DEFS 对齐',
+    Object.keys(WB).length === 8 && Object.keys(WB).every((k) => FACTOR_DEFS[k] && WB[k][0] < WB[k][1]));
+  check('权重范围：trend 0~40 / mom5 0~30 / lowVola 0~30 / 其余五个 0~25',
+    WB.trend[1] === 40 && WB.mom5[1] === 30 && WB.lowVola[1] === 30
+      && ['maAlign', 'mom20', 'vol', 'pullback', 'rsiFit'].every((k) => WB[k][1] === 25)
+      && Object.values(WB).every(([lo]) => lo === 0));
+  check('默认权重都在各自范围里',
+    Object.keys(FACTOR_DEFS).every((k) => DEFAULT_WEIGHTS[k] >= WB[k][0] && DEFAULT_WEIGHTS[k] <= WB[k][1]));
+  check('权重超上界按因子各自钳位（trend 999 → 40）', normalizeCfg({ weights: { trend: 999 } }).weights.trend === 40);
+  const wOver = normalizeCfg({ weights: { maAlign: 999, mom5: 999, mom20: 999, vol: 999, pullback: 999, rsiFit: 999, lowVola: 999 } }).weights;
+  check('权重超上界按因子各自钳位（maAlign→25 / mom5→30 / lowVola→30）',
+    wOver.maAlign === 25 && wOver.mom5 === 30 && wOver.lowVola === 30, wOver);
+  check('权重负值钳到 0（vol）', normalizeCfg({ weights: { vol: -5 } }).weights.vol === 0);
+  check('权重非数字回落默认值（不是 0）',
+    normalizeCfg({ weights: { trend: 'abc' } }).weights.trend === DEFAULT_WEIGHTS.trend);
+  check('权重范围内小数保留两位', normalizeCfg({ weights: { trend: 12.345 } }).weights.trend === 12.35
+    && normalizeCfg({ weights: { trend: 0.1 } }).weights.trend === 0.1);
+  check('weightValue 单独调用也钳位', weightValue('trend', 50) === 40 && weightValue('trend', null) === DEFAULT_WEIGHTS.trend);
+  const wdk = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10).replace(/-/g, '');
+  const ow = applyOverlayWeights({ trend: 40, vol: 10 }, { enabled: true, day: wdk, weightBias: { trend: 1.2, vol: 1.2 } });
+  check('AI overlay 加权后仍按每因子上限钳位', ow.trend === 40 && ow.vol === 12, ow);
   check('lastRun 只认 8 位数字', normalizeCfg({ lastRun: '20261210' }).lastRun === '20261210');
   check('lastRun 乱写清空', normalizeCfg({ lastRun: 'x' }).lastRun === '');
   check('lastRun 必须原样带回（丢了就每次 tick 都当调仓日）',

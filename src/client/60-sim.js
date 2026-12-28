@@ -77,6 +77,22 @@
       const deduped = (data && data.deduped) || [];
       const budget = (data && data.budget) || null;
       const factors = (data && data.factors) || {};
+      /* 因子权重（v1.16.12）：每个因子的可调上下限与默认值都由宿主 /quant/state 给，客户端不另写一套 */
+      const weights = (cfg && cfg.weights && typeof cfg.weights === 'object') ? cfg.weights : {};
+      const wBounds = (data && data.weightBounds && typeof data.weightBounds === 'object') ? data.weightBounds : {};
+      const wDefaults = (data && data.defaultWeights && typeof data.defaultWeights === 'object') ? data.defaultWeights : {};
+      const weightKeys = Object.keys(wBounds);
+      /* 权重存在 cfg.weights 里，不能直接走 commitNum（那只改 cfg 顶层键）；
+         失焦/回车提交整个 weights 对象（{...cfg, weights} 不丢其余参数）。 */
+      const commitWeight = (k, raw) => {
+        const text = String(raw == null ? '' : raw).trim();
+        const v = text === '' ? null : Number(text);
+        setDraft((d) => { const n = { ...d }; delete n['w.' + k]; return n; });
+        if (v != null && !Number.isFinite(v)) return;
+        const cur = weights[k] == null ? null : Number(weights[k]);
+        if (v === cur) return;
+        setCfg({ weights: { ...weights, [k]: v } });
+      };
       /* 调仓日提示：宿主 /quant/state 的 rebalance（交易日计数 + 脏 lastRun 不算数） */
       const rb = (data && data.rebalance && typeof data.rebalance === 'object') ? data.rebalance : null;
       const qrDay = (k) => (/^\d{8}$/.test(String(k || '')) ? `${String(k).slice(4, 6)}-${String(k).slice(6, 8)}` : '');
@@ -310,6 +326,45 @@
                   : null,
               )))
             : h('div', { className: 'dst-note' }, '还没有打分结果（宿主没取到日 K，或候选池为空）'),
+
+        /* ---- 因子权重（v1.16.12）：8 个因子各自在确认的上下限内可调 ---- */
+        weightKeys.length && Object.keys(wBounds).length
+          ? h('div', { className: 'dst-qweights' },
+              h('div', { className: 'dst-block-h', style: { marginTop: '8px' } },
+                h('span', { className: 'dst-block-t' }, '因子权重'),
+                h('span', { className: 'dst-block-n' }, '每项只能填右边标注范围内的数；合计不必凑 100，打分时内部归一化'),
+              ),
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px 14px', alignItems: 'center' } },
+                weightKeys.map((k) => {
+                  const bd = Array.isArray(wBounds[k]) ? wBounds[k] : [0, 100];
+                  const def = wDefaults[k] == null ? '' : wDefaults[k];
+                  const tip = `${(factors[k] && factors[k].hint) || k}｜可调范围 ${bd[0]}~${bd[1]}，默认 ${def}`;
+                  const cur = weights[k] == null ? (def === '' ? '' : String(def)) : String(weights[k]);
+                  return h('label', { key: k, style: { display: 'flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }, title: tip },
+                    h('span', { className: 'dst-note' }, (factors[k] && factors[k].label) || k),
+                    h('input', {
+                      type: 'number', className: 'dst-input dst-num', min: bd[0], max: bd[1], step: 1, title: tip,
+                      value: draft['w.' + k] != null ? draft['w.' + k] : cur,
+                      onChange: (e) => setDraft((d) => ({ ...d, ['w.' + k]: e.target.value })),
+                      onBlur: (e) => commitWeight(k, e.target.value),
+                      onKeyDown: (e) => {
+                        if (e.key === 'Enter') { e.preventDefault(); commitWeight(k, e.currentTarget.value); e.currentTarget.blur(); }
+                        if (e.key === 'Escape') { setDraft((d) => { const n = { ...d }; delete n['w.' + k]; return n; }); e.currentTarget.blur(); }
+                      },
+                    }),
+                    h('span', { className: 'dst-note' }, `${bd[0]}~${bd[1]}`),
+                  );
+                }),
+                Object.keys(wDefaults).length
+                  ? h('button', {
+                      className: 'dst-btn',
+                      title: '把 8 个因子权重恢复为默认值（仍可在范围内再改）',
+                      onClick: () => setCfg({ weights: { ...wDefaults } }),
+                    }, '恢复默认权重')
+                  : null,
+              ),
+            )
+          : null,
 
         /* ---- 第二层：组合（仓位） ---- */
         h('div', { className: 'dst-block-h', style: { marginTop: '8px' } },
