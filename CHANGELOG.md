@@ -1,5 +1,28 @@
 # 更新日志
 
+## 1.16.11（2026-12-28）
+
+> 说明：本版按 quant-desk 口径补齐量化面板「指标组合 / 风控与交易」两组参数，并把前几批量化改动合并为一次正式发布，版本号统一为 **1.16.11**。
+
+### 参数默认值按 quant-desk 对齐
+
+- **因子权重默认值**：趋势 23 / 多头排列 10 / 5日涨幅 15 / 20日涨幅 10 / 量比 10 / 距20日高 10 / RSI 适配 10 / 低波动 15（合计 103，内部归一化）。
+- **风控与交易默认值**：`topK` 10、`minScore` 70、`exitScore` 50、止损 -5%、分批每次减 30%、步长 8%、最多 3 次、调仓周期 5 个交易日、持有缓冲 2、最短持有 3 天、再平衡阈值 5%、最小成交金额 1000 元、单票 25%、总仓位 80%、每日最多买 3 笔、组合回撤熔断默认关闭（0）。
+- **`normalizeCfg` 重写**：缺省 / 空串 / 非数字统一回落 `DEFAULT_QUANT_CFG`（不再各处散写魔法数字）；新增 `exitFinalClear`、`rebalanceMode`、`smartCooldownDays`、`smartScoreGap`、`minUniverseSize`、`minFactorCoverage`、`limitPct` 的归一化与范围钳制。
+
+### 新增参数与逻辑
+
+- **`exitFinalClear`（默认开）**：分批减仓减到 `exitMaxTimes` 上限 / 不足一手时，若风控信号仍成立就清掉全部可卖股数（含零股）；设 `false` 保持旧口径「留 100 股底仓，不再自动卖」。
+- **智能调仓 `rebalanceMode='smart'`**：固定周期没到也可因评分差提前调仓，但要同时满足 ① 冷静期 `smartCooldownDays`（距上次真实调仓 ≥ N 个交易日，默认 3）② 分数差 `smartScoreGap`（未持有、仍在 topK 且 ≥ minScore 的最强挑战者 − 最弱持仓 ≥ 8）；命中时 `rebalance.{early:true,trigger:'score-gap'}`，当天只卖不买、新买入等固定调仓日，`rebalance` 带 `gap / challenger / weakest / reason`。
+- **小样本门槛 `minUniverseSize`（默认 5）**：有有效分数的候选少于该数时 `budget.binding='sample'`，这一轮只做风控退出、不按目标权重调仓；`/quant/state` 的 `budget` 新增 `sampleSize`。
+- **因子覆盖度 `minFactorCoverage`（默认 0.6）**：`scoreUniverse(rows, weights, { minFactorCoverage })` 按「该标的算得出的因子权重 / 启用因子总权重」过滤，覆盖不足的标的不进排名；因子行带 `factorCoverage`。
+- **回测涨跌停闸门 `limitPct`（默认 10）**：`tickSizeOf` / `limitPctOf` 按品种推断涨跌停幅度（北交所 30%、创业板 / 科创板与指定 ETF 20%、主板 ST 5%，其余用默认 10%），按最小报价单位四舍五入；涨停买不进、跌停卖不出记入 `backtest().unfilled`（最近 50 条），`limitPct=0` 关闭。
+- **面板（`src/client/60-sim.js`）**：信号区新增「最少样本」「因子覆盖」输入；组合区新增「调仓模式：固定周期 / 智能提前」与冷静期 / 评分差；风控区新增「到上限清仓」；执行区新增「涨跌停」；今日该卖区分「清仓 / 分批减仓」；样本不足时给出提示；`/sim/state` 的 `quantRebalance` 在 smart 模式下用真实评分重算。
+
+### 验证
+
+- `verify.mjs --offline` 486、`verify-client.mjs` 1209、`verify-quant.mjs` 374、`verify-analysis.mjs` 187，全部通过；客户端构建 12 个片段一致。
+
 ## 1.16.7（2026-12-24）
 
 ### 修复：模拟盘一直没有任何成交与决策记录

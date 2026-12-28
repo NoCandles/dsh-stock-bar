@@ -83,12 +83,15 @@
       const rbNote = (() => {
         if (!rb) return null;
         const every = rb.every || cfg.rebalanceEvery || 5;
+        const smart = cfg.rebalanceMode === 'smart';
         if (rb.due) {
+          if (rb.early) return `智能提前调仓：${rb.reason || '评分差触发'}；今天只卖不买，新买入等固定调仓日`;
           if (rb.stale) return `已到调仓日：上次记的 ${qrDay(rb.stale)} 其实没成交，不算数；下个成交时段会自动调仓（每 ${every} 个交易日）`;
           if (rb.lastRun) return `已到调仓日：距上次 ${qrDay(rb.lastRun)} 已 ${rb.days == null ? every : rb.days} 个交易日，下个成交时段自动调仓`;
           return `还没调过仓：下个成交时段自动建仓/调仓（每 ${every} 个交易日）`;
         }
-        return `每 ${every} 个交易日调一次：上次 ${qrDay(rb.lastRun)}，下次调仓 ${qrDay(rb.next)}（已过 ${rb.days} 个交易日）；非调仓日只盯止损/追踪止盈`;
+        const smartTip = smart && rb.reason ? `；智能：${rb.reason}` : '';
+        return `每 ${every} 个交易日调一次：上次 ${qrDay(rb.lastRun)}，下次调仓 ${qrDay(rb.next)}（已过 ${rb.days} 个交易日）；非调仓日只盯止损/追踪止盈${smartTip}`;
       })();
 
       /* 写参数：只改传进来的那几个键，其余保持原样（不能整体覆盖，否则 lastRun 等会被抹掉） */
@@ -266,11 +269,17 @@
           num('holdBuffer', '保持区', '已持有的票掉到第 topK+保持区 名以内不清仓，避免每天换仓', 1),
           num('exitScore', '掉队线', '调仓日低于这个分数触发风控减仓（分批卖，不再清仓；0 关闭）；非调仓日只盯止损/追踪止盈', 1),
         ),
+        h('div', { className: 'dst-form', style: { alignItems: 'center' } },
+          num('minUniverseSize', '最少样本', '有有效分数的候选少于这个数量时，不按排名调仓（样本太小排名不可信，这一轮只做风控退出）', 1),
+          h('span', { className: 'dst-note' }, '只 ｜'),
+          num('minFactorCoverage', '因子覆盖', '一只票至少要有这个比例的因子算出有效值才参与打分（0.6 = 60%）；缺 K 太多不算分，不硬凑', 0.05),
+          h('span', { className: 'dst-note' }, '（0~1）'),
+        ),
         scored.length
           ? h('div', { className: 'dst-qrank' },
               scored.slice(0, 8).map((s) => h('div', {
                 key: s.symbol,
-                className: 'dst-qrow' + (s.rank <= (cfg.topK || 3) ? ' dst-qrow-top' : ''),
+                className: 'dst-qrow' + (s.rank <= (cfg.topK || 10) ? ' dst-qrow-top' : ''),
                 title: s.explain || '',
                 onClick: () => setOpenRank(openRank === s.symbol ? null : s.symbol),
               },
@@ -315,6 +324,30 @@
           num('rebalanceEvery', '调仓间隔', '每几个交易日调一次仓；越频繁越贴最新排名，但手续费也越多', 1),
           h('span', { className: 'dst-note' }, '日'),
         ),
+        /* 调仓节律：固定周期 vs 智能提前（评分差够大才提前，提前当天只卖不买） */
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px', fontSize: '11px', flexWrap: 'wrap' } },
+          h('span', { className: 'dst-note' }, '调仓模式'),
+          h('div', { className: 'dst-seg' },
+            h('button', {
+              className: cfg.rebalanceMode === 'smart' ? '' : 'dst-on',
+              title: '按交易日计数，每「调仓间隔」个交易日调一次仓（原规则）',
+              onClick: () => setCfg({ rebalanceMode: 'fixed' }),
+            }, '固定周期'),
+            h('button', {
+              className: cfg.rebalanceMode === 'smart' ? 'dst-on' : '',
+              title: '固定周期没到，但未持有的强势候选评分比最弱持仓高出 ≥ 分差、且已过冷静期 → 允许提前调仓（提前调仓当天只卖不买，新买入仍等固定调仓日）',
+              onClick: () => setCfg({ rebalanceMode: 'smart' }),
+            }, '智能提前'),
+          ),
+        ),
+        cfg.rebalanceMode === 'smart'
+          ? h('div', { className: 'dst-form', style: { alignItems: 'center' } },
+              num('smartCooldownDays', '冷静期', '距上次真实调仓至少隔几个交易日，才允许因评分差提前调仓', 1),
+              h('span', { className: 'dst-note' }, '日 ｜'),
+              num('smartScoreGap', '分差', '未持有的强势候选（前 topK 且分数 ≥ 最低分）比最弱持仓高出多少分才提前调仓；差得少算「其实差不多」，不折腾', 1),
+              h('span', { className: 'dst-note' }, '分'),
+            )
+          : null,
         rbNote
           ? h('div', { className: 'dst-note', style: { marginTop: '3px' } }, rbNote)
           : null,
@@ -332,6 +365,11 @@
           ? h('div', { className: 'dst-note', style: { marginTop: '3px' } },
               `目标仓位 ${budget.investTargetPct}% 够不到：单票上限 ${cfg.maxSinglePct}% × 最多 ${cfg.topK} 只 = ` +
               `${budget.singleCapPct}%。想上更高仓位就提高单票上限或增加持有只数。`)
+          : null,
+        (budget && budget.binding === 'sample')
+          ? h('div', { className: 'dst-note', style: { marginTop: '3px' } },
+              `候选样本不足：有有效分数的只有 ${budget.sampleSize == null ? '—' : budget.sampleSize} 只（门槛 ${cfg.minUniverseSize} 只）` +
+              ' → 这一轮只做风控退出，不按排名开新仓/调仓（样本太小，排名没有说服力）')
           : null,
 
         /* ---- 第三层：风控 ---- */
@@ -352,9 +390,9 @@
           : null,
         h('div', { className: 'dst-form', style: { alignItems: 'center' } },
           /* 标签压到两个字：520px 侧栏里四个数字框要挤一行，长标签会直接挤到第二行 */
-          num('stopLossPct', '止损', '亏损到这个 % 触发风控减仓（负数是亏）；每次只减一部分、留一手底仓', 1),
+          num('stopLossPct', '止损', '亏损到这个 % 触发风控减仓（负数是亏）；每次按「减仓」比例卖，卖到次数上限后清掉剩余', 1),
           h('span', { className: 'dst-note' }, '% ｜'),
-          num('trailPct', '追止', '从持仓最高价回落超过这个 % 触发风控减仓（分批卖，不再一次卖光）', 1),
+          num('trailPct', '追止', '从持仓最高价回落超过这个 % 触发风控减仓（分批卖）', 1),
           h('span', { className: 'dst-note' }, '% ｜'),
           num('maxDrawdownPct', '熔断', '组合从高点回撤到这个 % 当天只卖不买', 1),
           h('span', { className: 'dst-note' }, '% ｜'),
@@ -362,12 +400,22 @@
           h('span', { className: 'dst-note' }, '笔'),
         ),
         h('div', { className: 'dst-form', style: { alignItems: 'center' } },
-          num('exitCutPct', '减仓', '触发止损/追止/掉队时，只卖「可卖股数」的这个比例（%）；每次至少留 100 股底仓，不会一把卖光', 5),
+          num('exitCutPct', '减仓', '触发止损/追止/掉队时，每次只卖「可卖股数」的这个比例（%）；卖到次数上限或不足一手时，信号仍成立就清掉全部可卖（含零股）', 5),
           h('span', { className: 'dst-note' }, '% ｜'),
           num('exitStepPct', '步长', '同一只减过一次后，价格要比上次减仓价再跌这个 % 才减下一批（防阴跌天天砍）', 1),
           h('span', { className: 'dst-note' }, '% ｜'),
-          num('exitMaxTimes', '次数', '同一只最多自动减几次；到上限后留底仓，不再自动卖（想清仓请手动）', 1),
+          num('exitMaxTimes', '次数', '同一只最多自动减几次；最后一次（或不足一手时）信号仍成立就直接清仓；关掉右边「到次数清仓」则到上限后留底仓', 1),
           h('span', { className: 'dst-note' }, '次'),
+          h('label', {
+            style: { display: 'flex', alignItems: 'center', gap: '4px' },
+            title: '减到次数上限 / 剩余不足一手时，若止损·追止·掉队信号仍成立就直接清掉全部可卖股数（含零股），不再留底仓——否则「减仓」永远减不干净，止损形同虚设',
+          },
+            h('input', {
+              type: 'checkbox', checked: cfg.exitFinalClear !== false, title: '到次数清仓',
+              onChange: (e) => setCfg({ exitFinalClear: e.target.checked }),
+            }),
+            h('span', { className: 'dst-note' }, '到次数清仓'),
+          ),
         ),
         /* 日内闸门（v1.16.8）：什么时候卖、什么量才卖 —— 止损不是任何时刻都卖，也不是缩量也卖 */
         h('div', { className: 'dst-form', style: { alignItems: 'center' } },
@@ -404,7 +452,7 @@
           : null,
         exits.length
           ? h('div', { className: 'dst-note', style: { marginTop: '4px' } },
-              `今天该卖（分批减仓，不卖光）：${exits.map((e) => `${e.name} ${e.shares} 股（${e.why}）`).join('、')}` +
+              `今天该卖：${exits.map((e) => `${e.name} ${e.shares} 股${e.final ? '（清仓）' : '（分批减仓）'}（${e.why}）`).join('、')}` +
               '；当天只减不加，拿回的现金不会再被买回去')
           : null,
         exitWaits.length
@@ -420,6 +468,8 @@
         h('div', { className: 'dst-form', style: { alignItems: 'center' } },
           h('button', { className: 'dst-btn', disabled: btBusy, onClick: runBacktest },
             btBusy ? '回测中…' : '用当前参数跑回测'),
+          num('limitPct', '涨跌停', '回测涨跌停闸门：开盘一字涨停买不进、一字跌停卖不出的日子直接跳过，不假设能成交（主板 10%、创业板/科创板 20%、ETF 10%、ST 5%，0 = 不看涨跌停）', 1),
+          h('span', { className: 'dst-note' }, '% ｜'),
           bt
             ? h('span', { className: 'dst-note' },
                 `${bt.days} 交易日 · 成交 ${(bt.metrics && bt.metrics.trades) || 0} 笔 · ${bt.from}→${bt.to}`)
@@ -888,7 +938,9 @@
           return { tone: 'wait', head: '待命', tail: `${(market && market.label) || '非交易时段'}，开盘后每 20 秒扫一次` };
         }
         if (!qRebalanceDay) {
-          return { tone: 'wait', head: '今天不是调仓日', tail: `上次 ${mmdd(qCountFrom)}，每 ${qEvery} 个交易日调一次${qNextRun ? ` · 下次调仓 ${mmdd(qNextRun)}` : ''}；止损/追踪止盈照常盯` };
+          const smart = qSet.rebalanceMode === 'smart';
+          const sm = (smart && qRb && qRb.reason) ? `；智能：${qRb.reason}` : '';
+          return { tone: 'wait', head: smart ? '今天不是固定调仓日' : '今天不是调仓日', tail: `上次 ${mmdd(qCountFrom)}，每 ${qEvery} 个交易日调一次${qNextRun ? ` · 下次调仓 ${mmdd(qNextRun)}` : ''}${sm}；止损/追踪止盈照常盯` };
         }
         return {
           tone: 'on', head: '今天调仓日，正在盯',

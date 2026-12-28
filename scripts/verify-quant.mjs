@@ -198,9 +198,15 @@ section('① 信号层：scoreUniverse（横截面排序）');
 section('参数规范化：normalizeCfg（范围钳制）');
 {
   const c = normalizeCfg({});
-  check('缺省 topK = 3', c.topK === 3);
-  check('缺省 minScore = 55', c.minScore === 55);
-  check('缺省止损 = −8%', c.stopLossPct === -8);
+  check('缺省 topK = 10', c.topK === 10);
+  check('缺省 minScore = 70', c.minScore === 70);
+  check('缺省止损 = −5%', c.stopLossPct === -5);
+  check('缺省回撤熔断关闭（0 = 不熔断）', c.maxDrawdownPct === 0);
+  check('缺省最小交易额 = 1000', c.minTradeAmount === 1000);
+  check('缺省分批减仓 30% 起、8% 一步、最多 3 次、末次清仓',
+    c.exitCutPct === 30 && c.exitStepPct === 8 && c.exitMaxTimes === 3 && c.exitFinalClear === true);
+  check('缺省小样本门槛 5 只、因子覆盖 0.6', c.minUniverseSize === 5 && c.minFactorCoverage === 0.6);
+  check('缺省回撤熔断线 0 不能被钳成正数', normalizeCfg({ maxDrawdownPct: 0 }).maxDrawdownPct === 0);
 
   check('topK 超上界钳到 10', normalizeCfg({ topK: 999 }).topK === 10);
   check('topK 低于下界钳到 1', normalizeCfg({ topK: 0 }).topK === 1);
@@ -236,10 +242,13 @@ section('③ 风控层：riskState（还能买多少）');
   check('可动用 = min(现金−地板, 仓位空间)', r.investable === 30000);
   check('没回撤不熔断', r.halted === false && r.reasons.length === 0);
 
-  const dd = riskState({ ...base, totalAssets: 80000, peakEquity: 100000 });
+  const dd = riskState({ ...base, totalAssets: 80000, peakEquity: 100000, cfg: { ...DEFAULT_QUANT_CFG, maxDrawdownPct: 12 } });
   check('回撤 20% ≥ 熔断线 12% 触发熔断', dd.halted === true);
   check('熔断后一分钱都不许买', dd.investable === 0);
   check('熔断理由写明回撤与熔断线', /回撤/.test(dd.reasons.join('')) && /熔断/.test(dd.reasons.join('')));
+
+  const ddOff = riskState({ ...base, totalAssets: 80000, peakEquity: 100000 });
+  check('缺省熔断线 0 = 关闭，回撤 20% 也不熔断', ddOff.halted === false, ddOff.reasons);
 
   const cap = riskState({ ...base, buysToday: 3 });
   check('当日已开 3 笔 ≥ 上限 3 笔触发熔断', cap.halted === true && /3 笔/.test(cap.reasons.join('')));
@@ -278,8 +287,11 @@ section('③ 风控层：checkBuy（最后一道闸门）');
   check('单票上限 25% − 已持 2 万 = 还能买 5000', single.ok === true && single.amount === 5000, single);
 
   const tooSmall = checkBuy({ risk: { ...risk, investable: 500 }, amount: 1000, symbol: 'A', positions: [], cfg: DEFAULT_QUANT_CFG });
-  check('小于最小交易额（2000）拒绝', tooSmall.ok === false);
+  check('可投额度 < 最小交易额（1000）拒绝', tooSmall.ok === false);
   check('拒绝理由说明是额度不足', /额度/.test(tooSmall.reason));
+
+  const belowMin = checkBuy({ risk: { ...risk, investable: 5000 }, amount: 999, symbol: 'A', positions: [], cfg: DEFAULT_QUANT_CFG });
+  check('金额低于最小交易额（1000）拒绝', belowMin.ok === false);
 }
 
 section('② 组合层：targetWeights（买谁、买多少）');
@@ -290,14 +302,16 @@ section('② 组合层：targetWeights（买谁、买多少）');
     { symbol: 'C', name: 'C', score: 70, rank: 3, close: 30 },
     { symbol: 'D', name: 'D', score: 60, rank: 4, close: 40 },
   ];
-  const w = targetWeights(scored, DEFAULT_QUANT_CFG);
+  // 这里的合成候选池只有 4 只，先关掉小样本门槛，专门验权重算法本身
+  const WCFG = { ...DEFAULT_QUANT_CFG, minUniverseSize: 1, topK: 3 };
+  const w = targetWeights(scored, WCFG);
   check('只取 topK=3 只', w.length === 3 && !w.some((x) => x.symbol === 'D'));
   // 注意：单票上限是硬顶。当目标仓位够高、前两名都撞到 25% 时，两名会「一样大」——
   // 这不是 bug，而是「宁可相等也不越过单票上限」。所以这里只能要求单调不减，
   // 严格递减要在单票上限不生效的参数下单独验（见下面 strict 那段）。
   check('分数高者拿得不比低分少', w[0].weight >= w[1].weight && w[1].weight >= w[2].weight,
     w.map((x) => x.weight));
-  const strict = targetWeights(scored, { ...DEFAULT_QUANT_CFG, maxSinglePct: 60 });
+  const strict = targetWeights(scored, { ...WCFG, maxSinglePct: 60 });
   check('单票上限不生效时严格按分数递减',
     strict[0].weight > strict[1].weight && strict[1].weight > strict[2].weight,
     strict.map((x) => x.weight));
@@ -305,15 +319,15 @@ section('② 组合层：targetWeights（买谁、买多少）');
   check('单票不超过 25%', w.every((x) => x.weight <= 25.0001));
   check('权重带价格（下单要算股数）', w.every((x) => near(x.price, scored.find((s) => s.symbol === x.symbol).close)));
 
-  const none = targetWeights([{ symbol: 'A', score: 10, rank: 1, close: 10 }], DEFAULT_QUANT_CFG);
+  const none = targetWeights([{ symbol: 'A', score: 10, rank: 1, close: 10 }], WCFG);
   check('全部低于最低分 → 空仓不买', none.length === 0);
 
   // 一只票 100 分也应被单票上限压住
-  const one = targetWeights([{ symbol: 'A', score: 100, rank: 1, close: 10 }], DEFAULT_QUANT_CFG);
+  const one = targetWeights([{ symbol: 'A', score: 100, rank: 1, close: 10 }], WCFG);
   check('满分的单只票仍受 25% 单票上限', one[0].weight <= 25.0001, one[0].weight);
 
   // 三只票挤在一起时，削顶后省下的额度要分给没超的（不能凭空蒸发）
-  const tight = targetWeights(scored, { ...DEFAULT_QUANT_CFG, maxSinglePct: 10, topK: 3 });
+  const tight = targetWeights(scored, { ...WCFG, maxSinglePct: 10, topK: 3 });
   check('削顶后总权重仍接近满仓（额度没蒸发）',
     tight.reduce((a, x) => a + x.weight, 0) > 20, tight.map((x) => x.weight));
   check('削顶后每只都不超上限', tight.every((x) => x.weight <= 10.0001));
@@ -325,7 +339,7 @@ section('② 组合层：targetWeights（买谁、买多少）');
     [{ symbol: 'A', score: 100, rank: 1, close: 10 },
      { symbol: 'B', score: 99, rank: 2, close: 10 },
      { symbol: 'C', score: 98, rank: 3, close: 10 }],
-    DEFAULT_QUANT_CFG,
+    WCFG,
   );
   check('满分级目标仓位报出真实目标值', full.investTargetPct > full.investedPct, full);
   check('单票上限截断时要标记 binding=maxSinglePct', full.binding === 'maxSinglePct', full);
@@ -333,7 +347,7 @@ section('② 组合层：targetWeights（买谁、买多少）');
   check('实际铺到的仓位与 targets 求和一致',
     near(full.targets.reduce((a, x) => a + x.weight, 0), full.investedPct), full);
 
-  const roomy = targetWeightsDetail(scored, { ...DEFAULT_QUANT_CFG, maxSinglePct: 60 });
+  const roomy = targetWeightsDetail(scored, { ...WCFG, maxSinglePct: 60 });
   check('单票上限不构成约束时不报 binding', roomy.binding === null, roomy);
 }
 
@@ -346,17 +360,17 @@ section('③ 风控层：exitSignal（什么时候卖）');
   check('没成本价返回 null', exitSignal({ symbol: 'A', shares: 100, avgCost: 0, price: 10 }, sym, cfg) === null);
 
   const stop = exitSignal({ symbol: 'A', shares: 100, avgCost: 10, price: 9.1, highWater: 10 }, sym, cfg);
-  check('浮亏 −9% ≤ −8% 触发止损', !!stop && /止损/.test(stop), stop);
+  check('浮亏 −9% ≤ −5% 触发止损', !!stop && /止损/.test(stop), stop);
 
   const hold = exitSignal({ symbol: 'A', shares: 100, avgCost: 10, price: 10.5, highWater: 10.6 }, sym, cfg);
   check('小赚小亏都不动', hold === null, hold);
 
-  const trail = exitSignal({ symbol: 'A', shares: 100, avgCost: 10, price: 9.5, highWater: 11 }, sym, cfg);
-  check('从高点 11 回落 13.6% ≥ 10% 触发追踪止盈', !!trail && /追踪止盈/.test(trail), trail);
+  const trail = exitSignal({ symbol: 'A', shares: 100, avgCost: 10, price: 9.6, highWater: 11 }, sym, cfg);
+  check('从高点 11 回落 12.7% ≥ 10% 触发追踪止盈', !!trail && /追踪止盈/.test(trail), trail);
 
   const lowScore = new Map([['A', { symbol: 'A', score: 20, rank: 9 }]]);
   const drop = exitSignal({ symbol: 'A', shares: 100, avgCost: 10, price: 10, heldDays: 10 }, lowScore, cfg);
-  check('评分跌破退出线 40 → 掉队卖出', !!drop && /掉队/.test(drop), drop);
+  check('评分跌破退出线 50 → 掉队卖出', !!drop && /掉队/.test(drop), drop);
 
   const young = exitSignal({ symbol: 'A', shares: 100, avgCost: 10, price: 10, heldDays: 1 }, lowScore, cfg);
   check('不足最短持有 3 天不因换仓卖出', young === null);
@@ -497,7 +511,7 @@ section('④ 执行层：backtest（不许有未来函数）');
      以前 lib/quant.js 里回测把 cashFloorPct 硬编码成 10，
      用户在设置页改成 0 或 40，回测结果一个字都不变（三档收益完全相同）。 */
   const wide = new Map();
-  for (let k = 0; k < 8; k++) wide.set(`W${k}`, makeCandles(70, 100, 0.8 + k * 0.15));
+  for (let k = 0; k < 8; k++) wide.set(`W${k}`, makeCandles(70, 10, 0.08 + k * 0.015));
   /* 要让地板真的绑定，目标仓位必须先超过「100% − 地板」：
      2 只 × 单票上限 60% + investBaseFrac 1 → 首日目标约 58%，floor 50 才卡得住（可投只剩 5 万）。 */
   const tight = { minScore: 0, investBaseFrac: 1, maxSinglePct: 60, topK: 2 };
@@ -534,8 +548,8 @@ section('一致性：常量与默认值');
   check('默认权重覆盖全部因子',
     Object.keys(FACTOR_DEFS).every((k) => Number(DEFAULT_WEIGHTS[k]) > 0));
   check('默认权重里有 8 个因子', Object.keys(DEFAULT_WEIGHTS).length === 8);
-  check('默认参数 topK=3 / minScore=55 / 止损 −8',
-    DEFAULT_QUANT_CFG.topK === 3 && DEFAULT_QUANT_CFG.minScore === 55 && DEFAULT_QUANT_CFG.stopLossPct === -8);
+  check('默认参数 topK=10 / minScore=70 / 止损 −5',
+    DEFAULT_QUANT_CFG.topK === 10 && DEFAULT_QUANT_CFG.minScore === 70 && DEFAULT_QUANT_CFG.stopLossPct === -5);
   check('默认参数允许调仓周期 5 个交易日', DEFAULT_QUANT_CFG.rebalanceEvery === 5);
   check('每个因子都有 label 与 unit（界面要显示）',
     Object.values(FACTOR_DEFS).every((d) => typeof d.label === 'string' && typeof d.unit === 'string'));
@@ -548,8 +562,8 @@ section('候选池：内置 DEFAULT_UNIVERSE');
   // 老配置里 usePool:false 曾经表示「只用自选」，升级不该悄悄改掉用户原来的行为
   check('旧配置 usePool:false 仍映射成 watch', normalizeCfg({ usePool: false }).scope === 'watch');
   check('非法 scope 值回落成 random', normalizeCfg({ scope: '乱写' }).scope === 'random');
-  check('随机抽取只数夹在 3~40', normalizeCfg({ randomPick: 999 }).randomPick === 40
-    && normalizeCfg({ randomPick: 1 }).randomPick === 3);
+  check('随机抽取只数夹在 3~40（且不得少于 minUniverseSize=5）', normalizeCfg({ randomPick: 999 }).randomPick === 40
+    && normalizeCfg({ randomPick: 1 }).randomPick === 5);
   check('同类去重默认开', normalizeCfg({}).dedupeTag === true);
   check('内置池至少 20 只（少于 20 只百分位排名没有意义）', DEFAULT_UNIVERSE.length >= 20, DEFAULT_UNIVERSE.length);
   check('内置池不超过池子上限 40 只', DEFAULT_UNIVERSE.length <= 40, DEFAULT_UNIVERSE.length);
@@ -738,10 +752,13 @@ section('调仓日：按交易日计，旧版「空调仓日」不算数');
 
 section('v1.16.7 分批减仓：planExitCut / 状态归整 / 回测');
 {
-  const c = normalizeCfg({});
-  check('默认参数：每次减 50% / 步长 8% / 最多 3 次',
-    c.exitCutPct === 50 && c.exitStepPct === 8 && c.exitMaxTimes === 3,
-    { exitCutPct: c.exitCutPct, exitStepPct: c.exitStepPct, exitMaxTimes: c.exitMaxTimes });
+  const d = normalizeCfg({});
+  check('默认参数（对齐 quant-desk）：每次减 30% / 步长 8% / 最多 3 次 / 末次清仓',
+    d.exitCutPct === 30 && d.exitStepPct === 8 && d.exitMaxTimes === 3 && d.exitFinalClear === true,
+    { exitCutPct: d.exitCutPct, exitStepPct: d.exitStepPct, exitMaxTimes: d.exitMaxTimes, exitFinalClear: d.exitFinalClear });
+  /* 本段是 v1.16.7「分批减仓、留底仓」的回归，固定用旧口径（50% / 不清仓）跑；
+     新默认 30% + 末次清仓另有断言（见下）。 */
+  const c = normalizeCfg({ exitCutPct: 50, exitFinalClear: false });
   check('减仓比例夹在 0~100', normalizeCfg({ exitCutPct: 150 }).exitCutPct === 100
     && normalizeCfg({ exitCutPct: -5 }).exitCutPct === 0);
   check('步长夹在 0.1~50', normalizeCfg({ exitStepPct: 0 }).exitStepPct === 0.1
@@ -780,6 +797,14 @@ section('v1.16.7 分批减仓：planExitCut / 状态归整 / 回测');
   const off = planExitCut({ shares: 10000, price: 1, cfg: { ...c, exitCutPct: 0 } });
   check('减仓比例=0：只提示不下单', off.shares === 0 && /只提示/.test(off.blocked), off);
 
+  /* 新默认（quant-desk）：每次 30%，减满 3 次后信号仍在 → 最后一笔清仓，不留底仓 */
+  const d1 = planExitCut({ shares: 10000, price: 1, state: undefined, cfg: d });
+  check('新默认：第一次减 30% = 3000 股（整手）', d1.shares === 3000 && d1.next.times === 1, d1);
+  const dFinal = planExitCut({ shares: 10000, price: 1, state: { times: 3, lastPrice: 1 }, cfg: d });
+  check('新默认：次数到顶后清仓（exitFinalClear）', dFinal.shares === 10000 && dFinal.final === true, dFinal);
+  const dNoFinal = planExitCut({ shares: 10000, price: 1, state: { times: 3, lastPrice: 1 }, cfg: { ...d, exitFinalClear: false } });
+  check('exitFinalClear=false 时仍是旧口径：留底仓不卖', dNoFinal.shares === 0 && !!dNoFinal.blocked, dNoFinal);
+
   /* 状态归整 */
   const st = normalizeExitState({
     A: { times: 2.9, lastPrice: 1.23456 }, B: { times: 0, lastPrice: 0 },
@@ -812,7 +837,7 @@ section('v1.16.7 分批减仓：planExitCut / 状态归整 / 回测');
     });
     crash.set(`S${k}`, arr);
   }
-  const cr = backtest({ candlesBySym: crash, cfg: normalizeCfg({ minScore: 0 }), initialCash: 1000000 });
+  const cr = backtest({ candlesBySym: crash, cfg: normalizeCfg({ minScore: 0, exitCutPct: 50, exitFinalClear: false }), initialCash: 1000000 });
   check('崩盘行情回测跑通', cr.ok === true, cr.error);
   const riskSell = (t) => t.side === 'sell' && /^(止损|追踪止盈)/.test(t.why || '');
   const exitSells = cr.trades.filter(riskSell);
@@ -1118,7 +1143,7 @@ section('风控冻结（v1.16.10）：风控票只走分批减仓，再平衡不
   const posA = { symbol: 'A', shares: 1000, price: 10, marketValue: 10000, heldDays: 10 };
   const posX = { symbol: 'X', shares: 1000, price: 10, marketValue: 10000, heldDays: 10 };
   const base = {
-    scored, totalAssets: 100000, cash: 90000, cannotSell: new Set(),
+    scored, totalAssets: 100000, cash: 90000, cannotSell: new Set(), cfg,
   };
 
   // (a) 已进 exits 的分批减仓票（mustSell 只卖 100 股）且仍在 targets 里 → 不能再被买回

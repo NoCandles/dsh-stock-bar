@@ -398,6 +398,19 @@ node scripts/peek-pack.mjs sh600519 short
 - **最短持有期同口径**：`simOpenDate(symbol)` 从成交记录取建仓日（含当日买入、清仓日重置的那个循环，原来 `simHeldDays` 的内联逻辑拆出来复用）。`quantPlan`：`heldDaysOf` Map 在 `exits` 循环之前算好，`exitSignal({ ...p, highWater: hw, heldDays })`；`planPositions = acc.positions.map(p => ({ ...p, heldDays: heldDaysOf.get(p.symbol) ?? ... }))` 传给 `planOrders`（`tooYoung` 要求 `heldDays` 是数字且 `< cfg.minHoldDays`，`null`/`undefined` 不挡）。`minHoldDays` 只挡「换仓 / 排名掉队」卖出，`exitSignal` 里的止损 / 追踪止盈不受它限制（`exitSignal` 内部 `if (held == null || held >= c.minHoldDays)` 只包住评分掉队那一支）。
 - **自检**：`verify-quant.mjs` 338 → 364；`verify.mjs --offline` 489 → 494（原 `gateFrozen` 两条源码守卫改写）；`verify-client.mjs` 1195、`verify-analysis.mjs` 187 不变且通过；`build-client --check` 通过。客户端无改动。
 
+## 量化参数对齐 quant-desk（v1.16.11）
+
+- **默认权重**（`lib/quant.js` `DEFAULT_WEIGHTS`）：`trend 23, maAlign 10, mom5 15, mom20 10, vol 10, pullback 10, rsiFit 10, lowVola 15`（合计 103，打分时归一化）。
+- **默认配置**（`DEFAULT_QUANT_CFG`）：`topK 10, minScore 70, exitScore 50, stopLossPct -5, exitCutPct 30, exitStepPct 8, exitMaxTimes 3, exitFinalClear true, maxDrawdownPct 0, rebalanceMode 'fixed', smartCooldownDays 3, smartScoreGap 8, minUniverseSize 5, minFactorCoverage 0.6, limitPct 10, rebalanceEvery 5, rebalanceBand 5, holdBuffer 2, minHoldDays 3, minTradeAmount 1000, maxSinglePct 25, maxInvestPct 80, maxBuysPerDay 3, rebalanceBuys 6, investBaseFrac 0.7, trailPct 10, exitStartTime '10:30', exitVolRatioMin 1, exitForceTime '14:30'`。
+- **`normalizeCfg`** 用 `pick(k)` 统一回落默认（null/''/NaN → 默认值），并 `clamp` 新参数：`smartCooldownDays 1..30`、`smartScoreGap 0..50`、`minUniverseSize 1..40`、`minFactorCoverage 0..1`、`limitPct 0..30`；`randomPick = max(randomPick, minUniverseSize)`；`exitFinalClear = c.exitFinalClear !== false`。
+- **`exitFinalClear`**：`planExitCut` 在「次数用完 / 减不出一手」且信号仍成立时返回 final（`shares` 为全部可卖，含零股）→ index.js 用清仓步长（允许零股）。false 时保持旧口径留 100 股。
+- **`smartRebalance({ lastRun, every, today, hasTrades, cfg, scored, heldSymbols })`**：先走 `rebalanceSchedule`；base.due 直接返回（`baseDue:true, trigger:'schedule'`）；`rebalanceMode!=='smart'` 返回不提前；无持仓 / 冷静期不足（`tradingDaysBetween(lastRun,today) < smartCooldownDays`）/ 持仓无评分 / 无未持有且 rank≤topK 且 score≥minScore 的挑战者 / 分数差 `< smartScoreGap` 都 `due:false` 带 `reason`；满足则 `{...base, due:true, baseDue:false, early:true, trigger:'score-gap', daysSince, gap, challenger, weakest, reason}`。
+- **小样本 / 因子覆盖门**：`scoreUniverse(rows, w, { minFactorCoverage })` 计算 `coverage = used / enabledWeight`，不足返回 null（过滤）；`targetWeightsDetail` 增加 `sampleSize` 与 `binding:'sample'`（有效评分标的 < minUniverseSize 时）；`quantPlan` 里 `targets: binding==='sample' ? [] : targets` 且 `rebalance: rb.due && binding!=='sample'`；`budget` 返回 `{ investTargetPct, investedPct, singleCapPct, binding, sampleSize }`。
+- **智能调仓接线（`lib/index.js`）**：`quantRebalanceOf(s, raw, todayKey, ctx)` 在 `ctx.scored` 存在且 smart 时调 `smartRebalance`；`quantPlan` 里 rb 改为在 scoring 之后算；`/sim/state` 也按 smart 重算 `quantRebalance`；`orders.notes` 追加「智能调仓：评分差触发提前调仓 → 今天只卖不买，新买入等固定调仓日」。
+- **回测涨跌停闸门**：`tickSizeOf(symbol)`（`sh5`/`sz1` → 0.001，其余 0.01）；`limitPctOf(symbol,name,defaultPct)`（`bj` 30、`sh688`/`sz30[01]` 20、`sh588`/`sz159915` 20、名称含 ST 5、其余 defaultPct）；`backtest` 对买单检查 `open >= 涨停`（涨停未成交）、卖单检查 `open <= 跌停`（跌停未成交），记入 `unfilled`（最近 50 条）；`limitPct=0` 关闭。
+- **面板**：`src/client/60-sim.js` 信号区新增「最少样本 / 因子覆盖」、组合区新增调仓模式 seg 与冷静期 / 评分差、风控区新增「到上限清仓」、执行区新增「涨跌停」；`verify-client.mjs` 夹具 `QUANT_CFG` 已加新字段，输入框 18→21，另加 3 个输入框测试 + 调仓模式 seg 测试 + exits final 文案测试。
+- **自检**：`verify-quant.mjs` 364 → 374；`verify-client.mjs` 1195 → 1209；`verify.mjs --offline` 486；`verify-analysis.mjs` 187；`build-client --check` 通过。
+
 ## 已知限制
 
 - 它是 DSH **窗口内**的状态栏，不是操作系统级的悬浮窗。页面级客户端插件没有创建
@@ -408,7 +421,7 @@ node scripts/peek-pack.mjs sh600519 short
   数字请以行情为准自己核对。
 - 插件本体做展示、记账与本地模拟盘；**模拟盘、规则自动交易、AI 自动决策、量化成交都只动本地虚拟账本**。
 - **回测是「事后诸葛亮」**：它只重放候选池里**今天还在的**那批标的（有生存者偏差，退市/换出池的标的不在里面），
-  成交价用次日开盘或当日收盘、按配置扣佣金与滑点，**没有模拟涨跌停买不进/卖不出、也没有盘中流动性**。
+  成交价用次日开盘或当日收盘、按配置扣佣金与滑点；v1.16.11 起有涨跌停闸门（`limitPct`，涨停买不进 / 跌停卖不出记入 `unfilled`），但**没有模拟盘中流动性**，新股无涨跌幅等特殊规则也不覆盖。
   它回答的是「这套参数在这批标的上有没有变好」，不是「明天一定赚钱」。
 - **量化默认关**：开关叫 `enabled`，默认 `false`；勾上之后也只在交易时段、且到了调仓日才动手。
   因子是纯价格/成交量因子（没有基本面、没有行业中性化），横截面排名只在**你自己的候选池**里有意义，

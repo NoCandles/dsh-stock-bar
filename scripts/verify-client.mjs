@@ -455,8 +455,10 @@ const QUANT_CFG = {
   topK: 3, minScore: 55, exitScore: 40, holdBuffer: 2,
   maxSinglePct: 25, maxInvestPct: 80, maxBuysPerDay: 3, rebalanceEvery: 5,
   stopLossPct: -8, trailPct: 10, maxDrawdownPct: 12,
-  exitCutPct: 50, exitStepPct: 8, exitMaxTimes: 3,
+  exitCutPct: 50, exitStepPct: 8, exitMaxTimes: 3, exitFinalClear: true,
   exitStartTime: '10:30', exitVolRatioMin: 1, exitForceTime: '14:30',
+  rebalanceMode: 'fixed', smartCooldownDays: 3, smartScoreGap: 8,
+  minUniverseSize: 5, minFactorCoverage: 0.6, limitPct: 10,
   rebalanceBand: 5, minTradeAmount: 2000, minHoldDays: 3,
   universe: [], feeBps: 2.5, minFee: 5, slipBps: 5, cashFloorPct: 10, lastRun: '',
   scope: 'random', randomPick: 14, dedupeTag: true,
@@ -4497,10 +4499,12 @@ section('四层量化面板');
     && /dst-num/.test(String((n.props && n.props.className) || '')))
     .map((n) => n.props);
   const cfgInputs = qInputs();
-  /* 18 个：topK/minScore/holdBuffer/exitScore、maxSinglePct/maxInvestPct/rebalanceEvery、
+  /* 21 个：topK/minScore/holdBuffer/exitScore、maxSinglePct/maxInvestPct/rebalanceEvery、
    * stopLoss/trail/maxDrawdown/maxBuysPerDay、exitCutPct/exitStepPct/exitMaxTimes（v1.16.7 分批减仓）、
-   * exitStartTime/exitVolRatioMin/exitForceTime（v1.16.8 日内闸门）、randomPick（随机范围抽几只） */
-  check('量化面板 18 个参数输入框', cfgInputs.length === 18, cfgInputs.length);
+   * exitStartTime/exitVolRatioMin/exitForceTime（v1.16.8 日内闸门）、randomPick（随机范围抽几只）、
+   * minUniverseSize/minFactorCoverage/limitPct（v1.16.11：小样本门槛/因子覆盖/涨跌停闸门）；
+   * 另外 smart 模式还会多出 smartCooldownDays/smartScoreGap 两个（见下方单独断言） */
+  check('量化面板 21 个参数输入框', cfgInputs.length === 21, cfgInputs.length);
   const numOf = (v) => qInputs().find((p) => String(p.value) === String(v));
   check('topK 输入框回填 3', !!numOf(3), qInputs().map((p) => p.value));
   check('minScore 回填 55', !!numOf(55), null);
@@ -4516,6 +4520,16 @@ section('四层量化面板');
   check('exitVolRatioMin 回填 1（量比下限）',
     qInputs().some((p) => String(p.value) === '1' && p.type === 'number'), qInputs().map((p) => p.value));
   check('exitForceTime 回填 14:30（尾盘兜底）', !!numOf('14:30'), null);
+  /* v1.16.11 三个新输入框：最少样本 / 因子覆盖 / 涨跌停闸门 */
+  check('最少样本输入框回填 5（minUniverseSize）',
+    qInputs().some((p) => String(p.value) === '5' && /有有效分数的候选少于/.test(String(p.title || ''))),
+    qInputs().filter((p) => /有有效分数的候选少于/.test(String(p.title || ''))).map((p) => p.value));
+  check('因子覆盖输入框回填 0.6（minFactorCoverage）',
+    qInputs().some((p) => String(p.value) === '0.6' && /至少要有这个比例/.test(String(p.title || ''))),
+    qInputs().filter((p) => /至少要有这个比例/.test(String(p.title || ''))).map((p) => p.value));
+  check('涨跌停闸门输入框回填 10（limitPct）',
+    qInputs().some((p) => String(p.value) === '10' && /涨跌停闸门/.test(String(p.title || ''))),
+    qInputs().filter((p) => /涨跌停闸门/.test(String(p.title || ''))).map((p) => p.value));
 
   /* 范围只有两档：自选 / 随机。按钮必须成对出现，且当前档要带 dst-on。
      注意整页别处还有 dst-seg（模拟盘的「买入/卖出」），必须限定在量化面板里找。 */
@@ -4534,6 +4548,42 @@ section('四层量化面板');
       && n.props.title === '同类只留一只');
     return cb && cb.props.checked === true;
   })(), null);
+
+  /* v1.16.11 调仓模式：固定周期 / 智能提前（smart 多两个参数 + 提示文案） */
+  const qModeSeg = () => collect(quantRoot()).filter((n) => /dst-seg/.test(String(n.props.className || '')))
+    .find((n) => allText(n.kids).includes('智能提前'));
+  check('调仓模式选择器渲染（固定周期 / 智能提前）', !!qModeSeg(), null);
+  const modeBtns = () => (qModeSeg() ? collect(qModeSeg()).filter((n) => n.tag === 'button') : []);
+  check('默认高亮固定周期', modeBtns().length === 2
+    && /dst-on/.test(String(modeBtns()[0].props.className || ''))
+    && /固定周期/.test(allText(modeBtns()[0].kids)), modeBtns().map((b) => b.props.className));
+  check('固定周期下没有冷静期/分差输入框', qInputs().length === 21, qInputs().length);
+  modeBtns()[1].props.onClick({});
+  await settle(10);
+  check('切到智能提前后多出冷静期/分差输入框（23 个）', qInputs().length === 23, qInputs().length);
+  check('冷静期回填 3', qInputs().some((p) => String(p.value) === '3' && /距上次真实调仓至少隔/.test(String(p.title || ''))), null);
+  check('分差回填 8', qInputs().some((p) => String(p.value) === '8' && /比最弱持仓高出多少分/.test(String(p.title || ''))), null);
+  SIM_STATE.quantRebalance = { due: false, days: 3, every: 5, lastRun: '20261210', next: '20261217', stale: '',
+    baseDue: false, early: false, trigger: null, daysSince: 2, reason: '冷静期 2/3 个交易日，不提前调仓' };
+  await requant();
+  check('智能模式展示未提前调仓的原因（冷静期 2/3）', /智能：冷静期 2\/3 个交易日，不提前调仓/.test(allText(tree)),
+    (allText(tree).match(/每 5 个交易日[^；]*；[^；]*/g) || []).slice(0, 2));
+  SIM_STATE.quantRebalance = { due: true, days: 3, every: 5, lastRun: '20261210', next: '20261215', stale: '',
+    baseDue: false, early: true, trigger: 'score-gap', daysSince: 3, gap: 9,
+    reason: '评分差 9 ≥ 8：新挑战者(78) 高于最弱持仓 旧持仓(69)；距上次调仓 3 个交易日，允许提前调仓（只卖不买）' };
+  await requant();
+  check('智能提前调仓日写明「只卖不买、新买入等固定调仓日」',
+    /智能提前调仓：评分差 9 ≥ 8/.test(allText(tree)) && /今天只卖不买，新买入等固定调仓日/.test(allText(tree)), null);
+  SIM_STATE.quantRebalance = undefined;
+  /* 小样本门槛：budget.binding === 'sample' 时给出提示 */
+  QUANT_STATE.budget = { binding: 'sample', sampleSize: 3, investTargetPct: 56, investedPct: 0, singleCapPct: 80 };
+  await requant();
+  check('样本不足时提示「候选样本不足」（门槛来自 minUniverseSize）',
+    /候选样本不足：有有效分数的只有 3 只（门槛 5 只）/.test(allText(tree)), allText(tree).slice(0, 300));
+  delete QUANT_STATE.budget;
+  modeBtns()[0].props.onClick({});
+  await settle(10);
+  check('切回固定周期后回到 21 个输入框', qInputs().length === 21, qInputs().length);
 
   /* 风控体检条：总资产 / 仓位 / 回撤 / 可动用 */
   const risk = findByClass(tree, 'dst-qrisk')[0];
@@ -4567,8 +4617,13 @@ section('四层量化面板');
     ?.props.onClick({});
   await settle(8);
   check('有该卖标的时列出「今天该卖」（带分批股数）',
-    /今天该卖（分批减仓，不卖光）：通信ETF华夏 500 股（排名掉到第 4/.test(allText(tree)), allText(tree).slice(0, 500));
+    /今天该卖：通信ETF华夏 500 股（分批减仓）（排名掉到第 4/.test(allText(tree)), allText(tree).slice(0, 500));
   check('该卖提示写明「当天只减不加」', /当天只减不加，拿回的现金不会再被买回去/.test(allText(tree)), null);
+  /* v1.16.11：兜底清仓那一笔要标「清仓」而不是「分批减仓」 */
+  QUANT_STATE.exits = [{ symbol: 'sh515050', name: '通信ETF华夏', why: '止损：浮亏 -9.12% ≤ -5%', shares: 800, final: true }];
+  await requant();
+  check('兜底清仓那笔标「清仓」',
+    /今天该卖：通信ETF华夏 800 股（清仓）（止损/.test(allText(tree)), allText(tree).slice(0, 300));
   QUANT_STATE.exits = keepExits;
   collect(tree).find((n) => n.tag === 'button' && allText(n.kids).includes('重算排名'))
     ?.props.onClick({});
