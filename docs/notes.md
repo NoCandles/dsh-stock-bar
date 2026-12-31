@@ -398,7 +398,7 @@ node scripts/peek-pack.mjs sh600519 short
 - **最短持有期同口径**：`simOpenDate(symbol)` 从成交记录取建仓日（含当日买入、清仓日重置的那个循环，原来 `simHeldDays` 的内联逻辑拆出来复用）。`quantPlan`：`heldDaysOf` Map 在 `exits` 循环之前算好，`exitSignal({ ...p, highWater: hw, heldDays })`；`planPositions = acc.positions.map(p => ({ ...p, heldDays: heldDaysOf.get(p.symbol) ?? ... }))` 传给 `planOrders`（`tooYoung` 要求 `heldDays` 是数字且 `< cfg.minHoldDays`，`null`/`undefined` 不挡）。`minHoldDays` 只挡「换仓 / 排名掉队」卖出，`exitSignal` 里的止损 / 追踪止盈不受它限制（`exitSignal` 内部 `if (held == null || held >= c.minHoldDays)` 只包住评分掉队那一支）。
 - **自检**：`verify-quant.mjs` 338 → 364；`verify.mjs --offline` 489 → 494（原 `gateFrozen` 两条源码守卫改写）；`verify-client.mjs` 1195、`verify-analysis.mjs` 187 不变且通过；`build-client --check` 通过。客户端无改动。
 
-## 量化参数对齐 quant-desk（v1.16.11）
+## 量化参数补全（v1.16.11）
 
 - **默认权重**（`lib/quant.js` `DEFAULT_WEIGHTS`）：`trend 23, maAlign 10, mom5 15, mom20 10, vol 10, pullback 10, rsiFit 10, lowVola 15`（合计 103，打分时归一化）。
 - **默认配置**（`DEFAULT_QUANT_CFG`）：`topK 10, minScore 70, exitScore 50, stopLossPct -5, exitCutPct 30, exitStepPct 8, exitMaxTimes 3, exitFinalClear true, maxDrawdownPct 0, rebalanceMode 'fixed', smartCooldownDays 3, smartScoreGap 8, minUniverseSize 5, minFactorCoverage 0.6, limitPct 10, rebalanceEvery 5, rebalanceBand 5, holdBuffer 2, minHoldDays 3, minTradeAmount 1000, maxSinglePct 25, maxInvestPct 80, maxBuysPerDay 3, rebalanceBuys 6, investBaseFrac 0.7, trailPct 10, exitStartTime '10:30', exitVolRatioMin 1, exitForceTime '14:30'`。

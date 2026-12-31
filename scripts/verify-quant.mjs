@@ -777,7 +777,7 @@ section('调仓日：按交易日计，旧版「空调仓日」不算数');
 section('v1.16.7 分批减仓：planExitCut / 状态归整 / 回测');
 {
   const d = normalizeCfg({});
-  check('默认参数（对齐 quant-desk）：每次减 30% / 步长 8% / 最多 3 次 / 末次清仓',
+  check('默认参数：每次减 30% / 步长 8% / 最多 3 次 / 末次清仓',
     d.exitCutPct === 30 && d.exitStepPct === 8 && d.exitMaxTimes === 3 && d.exitFinalClear === true,
     { exitCutPct: d.exitCutPct, exitStepPct: d.exitStepPct, exitMaxTimes: d.exitMaxTimes, exitFinalClear: d.exitFinalClear });
   /* 本段是 v1.16.7「分批减仓、留底仓」的回归，固定用旧口径（50% / 不清仓）跑；
@@ -821,7 +821,7 @@ section('v1.16.7 分批减仓：planExitCut / 状态归整 / 回测');
   const off = planExitCut({ shares: 10000, price: 1, cfg: { ...c, exitCutPct: 0 } });
   check('减仓比例=0：只提示不下单', off.shares === 0 && /只提示/.test(off.blocked), off);
 
-  /* 新默认（quant-desk）：每次 30%，减满 3 次后信号仍在 → 最后一笔清仓，不留底仓 */
+  /* 新默认：每次 30%，减满 3 次后信号仍在 → 最后一笔清仓，不留底仓 */
   const d1 = planExitCut({ shares: 10000, price: 1, state: undefined, cfg: d });
   check('新默认：第一次减 30% = 3000 股（整手）', d1.shares === 3000 && d1.next.times === 1, d1);
   const dFinal = planExitCut({ shares: 10000, price: 1, state: { times: 3, lastPrice: 1 }, cfg: d });
