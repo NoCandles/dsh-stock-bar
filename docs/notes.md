@@ -443,3 +443,9 @@ node scripts/peek-pack.mjs sh600519 short
 
 待提交的条目已经写好：[`contrib/awesome-dsh-plugin.yml`](contrib/awesome-dsh-plugin.yml)，
 对应目标是 `data/plugins/NoCandles__dsh-stock-bar.yml`（该列表一个插件一个 YAML 文件，README 由脚本生成）。
+
+## 市场描述精简与 Star 入口（v1.16.13）
+
+- 市场卡片描述是 awesome-dsh-plugin 目录里的 `description.zh` / `description.en`，不是 npm 的 description；目录数据 1911 字节的长描述在卡片里只会露出开头几行，所以「模拟盘」一直看不到。PR #28440 只改 `data/plugins/NoCandles__dsh-stock-bar.yml` 两行（zh 70 字 / en 221 字）：自选、持仓盈亏、K 线与盘口、价格预警 + 独立模拟盘（AI / 规则自动交易）+ 量化回测 + AI 复盘。本地 contrib、package.json（description / meta.description）、locale 同步为同一句。
+- 设置页 `SettingsTab` 末尾（数据源说明之后）新增 `.dst-star` 行：「如果觉得还不错，去 GitHub 点个 ⭐ Star 吧」；`window.open(repoUrl, '_blank', 'noopener,noreferrer')` 打开 https://github.com/NoCandles/dsh-stock-bar 。样式 `.dst-star` / `.dst-star-link` 放 `20-css.js` 的 `.dst-note` 后面；`verify-client.mjs` 的 `window` 替身加了 `open()` 记录，新增 4 条断言。
+- 自检：`verify-client.mjs` 1222 → 1226，`verify.mjs --offline` 486、`verify-quant.mjs` 384、`verify-analysis.mjs` 187、`build-client.mjs --check` 全过。

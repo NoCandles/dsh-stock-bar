@@ -402,6 +402,12 @@ text-align:left!important;color:var(--dst-dim)}
 .dst-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .dst-field{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--dst-dim)}
 .dst-note{color:var(--dst-dim);font-size:11px;line-height:1.6}
+/* 设置页最底部的 Star 入口：一句话，点它用系统浏览器打开 GitHub 仓库 */
+.dst-star{display:flex;align-items:center;justify-content:center;gap:3px;flex-wrap:wrap;
+  margin-top:2px;padding-top:12px;border-top:1px solid var(--dst-border)}
+.dst-star-link{cursor:pointer;border:none;border-bottom:1px dashed currentColor;background:none;padding:0;
+  font:inherit;font-size:11.5px;line-height:1.6;color:var(--dst-accent,#4c8dff)}
+.dst-star-link:hover{filter:brightness(1.2)}
 .dst-muted{color:var(--dst-dim)}
 .dst-table tbody tr.dst-hit-row{background:color-mix(in srgb,var(--dst-up) 12%,transparent)}
 /* 取不到实时行情、按成本暂估的行：整行压暗，避免被误读成真实盈亏 */
@@ -778,4 +784,3 @@ text-align:left!important;color:var(--dst-dim)}
 .dst-cal-title{color:var(--dst-fg)}
 .dst-cal-none{padding-left:2px}
 `;
-

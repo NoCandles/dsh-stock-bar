@@ -1,5 +1,26 @@
 # 更新日志
 
+## 1.16.13（2026-12-31）
+
+> 说明：精简插件市场描述（把模拟盘写进去），并在设置页最底部加 GitHub Star 入口。
+
+### 市场描述精简
+
+- `contrib/awesome-dsh-plugin.yml`、`package.json`（`description` / `meta.description`）、`locale/zh.json`、`locale/en.json` 换成同一句新描述：
+  - 中文：钉在 DSH 窗口顶部的股票行情条：自选、持仓盈亏、K 线与盘口、价格预警；带独立模拟盘（AI / 规则自动交易）、量化回测和 AI 复盘。
+  - 英文：An always-on stock ticker at the top of the DSH window: watchlist, holdings P&L, charts, order book and price alerts, plus an isolated paper-trading account (AI or rule-based auto-trading), quant backtests and AI reviews.
+- 市场卡片实际读的是 awesome-dsh-plugin 收录条目（`data/plugins/NoCandles__dsh-stock-bar.yml`），已在 PR #28440 里更新 en/zh 两行；等维护者合并后目录刷新才会显示新描述。
+
+### 设置页底部新增 Star 入口
+
+- `src/client/50-views.js` 的 `SettingsTab` 末尾（数据源说明之后）新增一行：「如果觉得还不错，去 GitHub 点个 ⭐ Star 吧」；点击 `window.open('https://github.com/NoCandles/dsh-stock-bar', '_blank', 'noopener,noreferrer')` 打开仓库。
+- `src/client/20-css.js` 新增 `.dst-star`（居中换行、上分隔线）与 `.dst-star-link`（虚线下划线链接样式）。
+- `scripts/verify-client.mjs` 新增 4 条断言（入口文字、样式、点击打开的 URL / target / features、title）。
+
+### 验证
+
+- `verify-client.mjs` 1222 → 1226；`verify.mjs --offline` 486、`verify-quant.mjs` 384、`verify-analysis.mjs` 187 全过；`build-client.mjs --check` 通过。当前构建 12 个片段 / 9006 行 / 409671 字节。
+
 ## 1.16.12（2026-12-28）
 
 > 说明：因子权重从「只有默认值」改成「面板里自己调」，每个因子按用户确认的范围钳位（1.16.11 只改了默认权重，没有给面板入口）。

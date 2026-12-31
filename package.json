@@ -1,16 +1,16 @@
 {
   "name": "dsh-stock-bar",
-  "version": "1.16.12",
+  "version": "1.16.13",
   "type": "module",
   "scripts": {
     "build": "node scripts/build-client.mjs",
     "check:client": "node scripts/build-client.mjs --check",
     "test": "node scripts/build-client.mjs --check && node scripts/verify.mjs --offline && node scripts/verify-client.mjs && node scripts/verify-quant.mjs && node scripts/verify-analysis.mjs"
   },
-  "description": "顶部状态栏实时股票行情条：自选股、持仓成本、盈亏、K线图 · Always-on stock quotes strip at the top of the DSH window.",
+  "description": "钉在 DSH 窗口顶部的股票行情条：自选、持仓盈亏、K 线与盘口、价格预警、独立模拟盘与量化回测、AI 复盘 · Always-on DSH stock ticker with paper trading, quant backtests and AI reviews.",
   "meta": {
     "title": "顶部股票行情条",
-    "description": "在窗口顶部常驻的实时行情条：自选股涨跌、持仓股数与成本价、当日与总盈亏、K线图。"
+    "description": "钉在 DSH 窗口顶部的股票行情条：自选、持仓盈亏、K 线与盘口、价格预警；带独立模拟盘（AI / 规则自动交易）、量化回测和 AI 复盘。"
   },
   "keywords": [
     "dsh",

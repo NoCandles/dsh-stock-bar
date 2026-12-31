@@ -1138,10 +1138,15 @@ function clearIntervalShim(id) { liveIntervals.delete(id); intervals.delete(id);
 
 let rafCount = 0;
 const windowListeners = new Map();
+const windowOpened = [];
 const window = {
   devicePixelRatio: 2,
   innerWidth: 1440,
   innerHeight: 900,
+  open(url, target, features) {
+    windowOpened.push({ url: String(url), target: String(target || ''), features: String(features || '') });
+    return null;
+  },
   addEventListener(type, fn) {
     const a = windowListeners.get(type) || [];
     a.push(fn);
@@ -5407,6 +5412,25 @@ section('旧宿主不认新设置项时的提示');
   check('再点恢复自由拖动', toggleRow('停靠会话视图'));
   await settle(12);
   check('恢复 barDocked=false', STATE.settings.barDocked === false, STATE.settings.barDocked);
+
+  // 设置最底部的 Star 入口：点它用新标签打开 GitHub 仓库（桌面端由宿主交给系统浏览器）
+  const starBtn = findByClass(tree, 'dst-star-link')[0];
+  check('设置页有 Star 入口（正文 + 按钮）',
+    !!starBtn && allText(tree).includes('如果觉得还不错')
+    && allText(tree).includes('去 GitHub 点个 ⭐ Star 吧'), starBtn && allText(starBtn));
+  check('Star 入口的样式已声明',
+    styleTags[0] && /\.dst-star-link\{/.test(styleTags[0].textContent), null);
+  const starOpenedBefore = windowOpened.length;
+  if (starBtn) starBtn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  const starOpen = windowOpened[starOpenedBefore];
+  check('点 Star 入口打开 GitHub 仓库（新标签 + noopener）',
+    windowOpened.length === starOpenedBefore + 1 && !!starOpen
+    && starOpen.url === 'https://github.com/NoCandles/dsh-stock-bar'
+    && starOpen.target === '_blank' && /noopener/.test(starOpen.features)
+    && /noreferrer/.test(starOpen.features), starOpen);
+  check('Star 入口按钮带仓库地址提示', !!starBtn
+    && String(starBtn.props.title || '').includes('https://github.com/NoCandles/dsh-stock-bar'),
+    starBtn && starBtn.props.title);
 
   const before = STATE.settings.showKline;
   DROP_UNKNOWN_SETTINGS = true; // 宿主装的是旧版本，showKline 这个键它不认识

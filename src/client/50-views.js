@@ -1669,6 +1669,17 @@
           h('br'),
           `更新时间：${state && state.serverTime ? fmtTime(state.serverTime) : '--'}${state && state.quotesStale ? '（行情可能已过期）' : ''}`,
         ),
+
+        h('div', { className: 'dst-star' },
+          h('span', { className: 'dst-note' }, '如果觉得还不错，'),
+          h('button', {
+            type: 'button',
+            className: 'dst-star-link',
+            title: '打开 GitHub 仓库：https://github.com/NoCandles/dsh-stock-bar',
+            onClick: () => {
+              window.open('https://github.com/NoCandles/dsh-stock-bar', '_blank', 'noopener,noreferrer');
+            },
+          }, '去 GitHub 点个 ⭐ Star 吧'),
+        ),
       );
     }
-
